@@ -1,0 +1,6 @@
+# Seminar grading environment (Colab runtime 2026.01), Python 3.12.12
+# Install with:  python -m pip install -r requirements.txt
+numpy==2.0.2
+scipy==1.16.3
+matplotlib==3.10.0
+torch==2.9.0
