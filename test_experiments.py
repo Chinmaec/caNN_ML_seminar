@@ -131,12 +131,11 @@ def test_summary_reads_runs():
         rows = build_summary("demo", tmp)
         get = lambda t, q: next(r for r in rows if r["table"].startswith(t) and r["quantity"] == q)
         assert get("Table 4 (heston", "MSE")["ours"] == 2e-6 and get("Table 4 (heston", "MSE")["paper"] == 1.23e-7
-        assert get("Table 7", "mean |rho - true|")["ours"] == 0.5            # the demo run, not the newer full run
+        assert get("Table 7", "mean abs. deviation rho")["ours"] == 0.5            # the demo run, not the newer full run
         assert get("Table 8", "J")["ours"] == "not run"
         assert get("Table 11", "lambdaJ")["ours"] == 2.1                     # seed 2 row [Table 11]
         csv_p, md_p = write_summary(rows, tmp, "demo")
-        assert "| mean |rho - true| | 0.5 | 0.0244 |" in open(md_p).read()
-
+        assert "| mean abs. deviation rho | 0.5 | 0.0244 |" in open(md_p).read()
 
 # ---------------------------------------------------------------- runner with dated log
 if __name__ == "__main__":

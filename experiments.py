@@ -335,7 +335,7 @@ def build_summary(preset, results_dir="results", cal_cfg=CAL_CONFIG):
         P, d = E[exp]["paper"], newest_run(results_dir, f"calibration_{exp}", preset)
         s = {r["quantity"]: float(r["value"]) for r in read_csv(os.path.join(d, "summary.csv"))} if d else {}
         for p in E[exp]["free"]:
-            add(P["table"], f"mean |{p} - true|", s.get(f"mean_absdev_{p}", "not run"), P["absdev"][p], d or "-")
+            add(P["table"], f"mean abs. deviation {p}", s.get(f"mean_absdev_{p}", "not run"), P["absdev"][p], d or "-")
         for q, key, pv in (("J", "mean_J", P["J"]), ("MJ = J/N", "mean_MJ", P["MJ"]),
                            ("function evaluations", "mean_fe_quotes", P["fe"]),
                            ("seconds per calibration", "mean_seconds", f"{P['cpu_s']} CPU / {P['gpu_s']} GPU")):
@@ -366,9 +366,14 @@ def build_summary(preset, results_dir="results", cal_cfg=CAL_CONFIG):
     return rows
 
 
-def _fmt(v):
-    return f"{v:.4g}" if isinstance(v, float) else str(v)
+def _fmt(v, digits=4):
+    """Number -> text with `digits` significant digits (R^2 needs more: 0.9999903 would show as 1)."""
+    return f"{v:.{digits}g}" if isinstance(v, float) else str(v)
 
+
+def _digits(quantity):
+    """8 significant digits for R^2 rows (Table 4 reports 7 decimals), 4 for everything else."""
+    return 8 if quantity == "R2" else 4
 
 def write_summary(rows, run_dir, preset):
     """summary.csv (all rows) and summary.md (one table per paper table) for Viktor's report."""
@@ -376,13 +381,15 @@ def write_summary(rows, run_dir, preset):
     with open(csv_path, "w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=["table", "quantity", "ours", "paper", "source"])
         w.writeheader()
-        w.writerows({**r, "ours": _fmt(r["ours"]), "paper": _fmt(r["paper"])} for r in rows)
+        w.writerows({**r, "ours": _fmt(r["ours"], _digits(r["quantity"])),
+                     "paper": _fmt(r["paper"], _digits(r["quantity"]))} for r in rows)    
     L = [f"# Ours vs paper (preset {preset})", "",
          "Our numbers come from the newest run of each block with this preset (folder in 'source' of summary.csv).",
          "Paper timings are on an Intel i5 CPU / NVIDIA Tesla P100 GPU [Table 7 caption]; ours are on this machine.", ""]
     for table in dict.fromkeys(r["table"] for r in rows):
         L += [f"## {table}", "", "| quantity | ours | paper |", "|---|---|---|"]
-        L += [f"| {r['quantity']} | {_fmt(r['ours'])} | {_fmt(r['paper'])} |" for r in rows if r["table"] == table]
+        L += [f"| {r['quantity']} | {_fmt(r['ours'], _digits(r['quantity']))} | "
+              f"{_fmt(r['paper'], _digits(r['quantity']))} |" for r in rows if r["table"] == table]
         L.append("")
     with open(md_path, "w") as fh:
         fh.write("\n".join(L))

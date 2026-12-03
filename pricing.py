@@ -1,8 +1,8 @@
-"""pricing.py - Block A: the slow "true" solver (Black-Scholes + Brent here; COS later)."""
+"""pricing.py - Block A: the slow "true" solver. COS pricing of European puts under Heston and Bates
+[Appendix, Eq. (23)-(24), p.26] and Black-Scholes implied volatility by Brent's method [p.5, p.18]."""
 import numpy as np
 from scipy.special import ndtr          # standard normal CDF, fast and vectorised
-from scipy.optimize import brentq       # Brent's root finder (paper [p. 5, p. 18])3
-
+from scipy.optimize import brentq       # Brent's root finder (paper [p. 5, p. 18])
 def bs_put_price(S0, K, r, tau, sigma): 
     """Black-Scholes European put price.
     Inputs: S0, K, r, tau, sigma - floats or broadcastable numpy arrays. Output: put price."""    

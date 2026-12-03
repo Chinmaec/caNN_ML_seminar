@@ -165,8 +165,40 @@ def test_config_matches_paper():
 
 
 # ---------------------------------------------------------------- PyTorch parts (need network.py)
+# def test_hessian_autograd_matches_finite_differences():
+#     import torch
+#     import network as N
+#     N.set_seeds(0)
+#     net = N.freeze(N.build_network("heston"))                          # untrained is fine: we test the derivative
+#     tau, m = market_grid()
+#     free, fixed = ["rho", "kappa", "gamma", "vbar", "v0"], {"r": 0.03}
+#     theta = {"rho": -0.5, "kappa": 0.75, "gamma": 0.4, "vbar": 0.25, "v0": 0.25}
+#     sigma_star = np.full(35, 0.3)
+#     H, _ = C.hessian_mse(net, theta, free, fixed, tau, m, HESTON_NAMES, sigma_star)
+#     assert H.shape == (5, 5) and np.allclose(H, H.T, atol=1e-12)        # a Hessian is symmetric
+#     net64 = copy.deepcopy(net).double()
+
+#     def mse(v):                                                         # same objective, plain forward passes
+#         X = build_inputs(np.array([v]), free, fixed, tau, m, HESTON_NAMES)
+#         with torch.no_grad():
+#             return float(torch.mean((net64(torch.tensor(X)) - torch.tensor(sigma_star)) ** 2))
+
+#     v0, h = np.array([theta[p] for p in free]), 1e-4
+#     Hfd = np.zeros((5, 5))
+#     for i in range(5):
+#         for j in range(5):
+#             ei, ej = np.eye(5)[i] * h, np.eye(5)[j] * h
+#             Hfd[i, j] = (mse(v0 + ei + ej) - mse(v0 + ei - ej) - mse(v0 - ei + ej) + mse(v0 - ei - ej)) / (4 * h * h)
+#     assert np.allclose(H, Hfd, atol=1e-4 * np.abs(H).max()), (H, Hfd)
+
 def test_hessian_autograd_matches_finite_differences():
+    """hessian_mse (autograd) checked in two ways.
+    (a) Real ReLU network: ReLU has kinks, its second derivative is 0 almost everywhere, so the Hessian of the MSE
+        is only the Gauss-Newton part (2/N) J^T J: symmetric and positive semi-definite.
+    (b) Finite differences are only valid on a smooth function (a step across a ReLU kink measures a jump in the
+        gradient, not a curvature). Test only: the ReLUs of a copy are replaced by tanh, then autograd vs FD."""
     import torch
+    import torch.nn as nn
     import network as N
     N.set_seeds(0)
     net = N.freeze(N.build_network("heston"))                          # untrained is fine: we test the derivative
@@ -174,9 +206,19 @@ def test_hessian_autograd_matches_finite_differences():
     free, fixed = ["rho", "kappa", "gamma", "vbar", "v0"], {"r": 0.03}
     theta = {"rho": -0.5, "kappa": 0.75, "gamma": 0.4, "vbar": 0.25, "v0": 0.25}
     sigma_star = np.full(35, 0.3)
+
+    # (a) real ReLU network: symmetric and positive semi-definite
     H, _ = C.hessian_mse(net, theta, free, fixed, tau, m, HESTON_NAMES, sigma_star)
     assert H.shape == (5, 5) and np.allclose(H, H.T, atol=1e-12)        # a Hessian is symmetric
-    net64 = copy.deepcopy(net).double()
+    assert np.linalg.eigvalsh(H).min() > -1e-10 * np.abs(H).max()      # PSD up to round-off
+
+    # (b) smooth copy (tanh instead of ReLU): autograd Hessian == finite-difference Hessian
+    smooth = copy.deepcopy(net)
+    for i, layer in enumerate(smooth.mlp):
+        if isinstance(layer, nn.ReLU):
+            smooth.mlp[i] = nn.Tanh()                                   # test only, the real network keeps ReLU
+    H, _ = C.hessian_mse(smooth, theta, free, fixed, tau, m, HESTON_NAMES, sigma_star)
+    net64 = copy.deepcopy(smooth).double()
 
     def mse(v):                                                         # same objective, plain forward passes
         X = build_inputs(np.array([v]), free, fixed, tau, m, HESTON_NAMES)
@@ -190,8 +232,7 @@ def test_hessian_autograd_matches_finite_differences():
             ei, ej = np.eye(5)[i] * h, np.eye(5)[j] * h
             Hfd[i, j] = (mse(v0 + ei + ej) - mse(v0 + ei - ej) - mse(v0 - ei + ej) + mse(v0 - ei - ej)) / (4 * h * h)
     assert np.allclose(H, Hfd, atol=1e-4 * np.abs(H).max()), (H, Hfd)
-
-
+    
 def test_end_to_end_all_experiments_tiny():
     import network as N
     from data_gen import CONFIG as DCFG, generate

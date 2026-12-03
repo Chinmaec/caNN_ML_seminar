@@ -241,8 +241,9 @@ def load_network(model, net_preset, model_path=None, cfg=CAL_CONFIG):
             raise FileNotFoundError(f"{latest} not found. Train first: python network.py {net_preset} {model}, "
                                     f"or pass the model.pt path as third argument.")
         model_path = os.path.join(open(latest).read().strip(), "model.pt")
-    if not os.path.exists(model_path):                      # LATEST is written when training STARTS
-        raise FileNotFoundError(f"{model_path} does not exist yet (training still running or interrupted?)")
+    if not os.path.exists(model_path):                      # wrong path given, or model.pt moved/deleted
+        raise FileNotFoundError(f"{model_path} not found (wrong path given, or the run folder was moved "
+                                f"or model.pt deleted). Retrain: python network.py {net_preset} {model}")
     net, ck = NET.load_model(model_path)                    # frozen [p.2, p.9]: weights never change below
     if ck["model"] != model:                                # e.g. a Bates network given to a Heston experiment
         raise ValueError(f"{model_path} is a '{ck['model']}' network, this experiment needs '{model}'")
