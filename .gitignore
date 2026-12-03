@@ -1,6 +1,9 @@
 # Results folder (all generated output)
 results/
 
+# Data files
+data/
+
 # Python virtual environment
 .venv/
 
