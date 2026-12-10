@@ -75,7 +75,9 @@ def run_step(kind, args, preset):
         return run_dir
     if kind == "calibrate":
         import calibrate
-        run_dir, _ = calibrate.run(calibrate.CAL_CONFIG, args[0], preset)
+        workers = max(1, (os.cpu_count() or 1) - 2)                  # our choice: all cores but 2 (machine stays usable)
+        cfg = {**calibrate.CAL_CONFIG, "workers": workers}           # grid cases in parallel; DE is seeded per case,
+        run_dir, _ = calibrate.run(cfg, args[0], preset)            # so the results do not depend on the worker count
         return run_dir
     if kind == "experiments":
         run_dir, _ = experiments.run(experiments.EXP_CONFIG, preset, "all")
