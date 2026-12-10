@@ -3,8 +3,9 @@
 Every run writes  results/tests/test_calibrate_<YYYY-MM-DD_HH-MM-SS>.txt  with date, time, library versions and
 PASS / FAIL (+ error) for every test. Tests 1-12 need only NumPy/SciPy; the last two need PyTorch + network.py.
 """
-import os, sys
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))   # project root: modules live there
+import os
+import sys
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import copy
 import time
 import platform

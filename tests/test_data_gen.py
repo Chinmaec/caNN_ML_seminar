@@ -1,6 +1,7 @@
 """test_data_gen.py - tiny standalone checks for data_gen.py.   Run: python test_data_gen.py"""
-import os, sys
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))   # project root: modules live there
+import os
+import sys
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import copy
 import numpy as np
 from data_gen import CONFIG, sample_parameters, split_indices, build_dataset, price_and_iv

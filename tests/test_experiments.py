@@ -3,8 +3,9 @@
 Every run writes  results/tests/test_experiments_<YYYY-MM-DD_HH-MM-SS>.txt  with date, time, library versions and
 PASS / FAIL (+ error) for every test. No test needs PyTorch: the network is replaced by known functions.
 """
-import os, sys
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))   # project root: modules live there
+import os
+import sys
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import copy
 import time
 import tempfile

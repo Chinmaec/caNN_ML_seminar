@@ -3,8 +3,9 @@ Run:   python test_pricing_bates.py
 The Heston functions are not tested here (your 19 pricing tests do that); we only check that
 Bates reduces to them (tests 1-2) and that the new jump pieces are right (tests 3-8).
 """
-import os, sys
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))   # project root: modules live there
+import os
+import sys
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from math import factorial
 import numpy as np
 from scipy.stats import qmc

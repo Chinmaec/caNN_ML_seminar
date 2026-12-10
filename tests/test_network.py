@@ -3,8 +3,9 @@
 Every run writes  results/tests/test_network_<YYYY-MM-DD_HH-MM-SS>.txt  with the date, time, library versions,
 and PASS / FAIL (+ error message) for every test, so you can see later exactly what was checked and when.
 """
-import os, sys
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))   # project root: modules live there
+import os
+import sys
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import copy
 import math
 import tempfile

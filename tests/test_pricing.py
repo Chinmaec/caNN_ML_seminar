@@ -1,10 +1,12 @@
 """Standalone tests for pricing.py. Run:  python test_pricing.py"""
+import os
+import sys
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import time
 import numpy as np
 from scipy.integrate import quad
 from pricing import *
-import os, sys
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))   # project root: modules live there
+
 
 def ok(name, cond, info=""):
     print(("PASS " if cond else "FAIL ") + name, info); return cond

@@ -3,8 +3,9 @@
 The real steps (data, training, calibration) are replaced by a recording stand-in, so this takes seconds and needs
 no PyTorch. Writes results/tests/test_main_<YYYY-MM-DD_HH-MM-SS>.txt with PASS / FAIL for every test.
 """
-import os, sys
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))   # project root: modules live there
+import os
+import sys
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import time
 import tempfile
 import traceback
