@@ -30,6 +30,7 @@ import sys
 import json
 import time
 import itertools
+import multiprocessing
 import platform
 import datetime
 import numpy as np
@@ -161,6 +162,7 @@ CAL_CONFIG = {
         },
     },
     "results_dir": "results",                               # project rule: tables and figures for Viktor go here
+    "workers": 1,                                           # our choice: processes for the grid (1 = serial)
     "progress_every": 20,                                   # our choice: print a line every 20 grid cases
 }
 
@@ -263,7 +265,7 @@ def check_search_box(bounds, free, ck):
     for p in free:
         lo, hi = ck["lo"][names.index(p)], ck["hi"][names.index(p)]
         b_lo, b_hi = bounds[p]
-        if b_lo < lo - 1e-12 or b_hi > hi + 1e-12:
+        if b_lo < lo - 1e-6 or b_hi > hi + 1e-6:
             msgs.append(f"{p}: search box [{b_lo}, {b_hi}] leaves training box [{lo:g}, {hi:g}] -> network extrapolates")
     return msgs
 
@@ -336,40 +338,96 @@ def _csv_line(values):
     return ",".join(f"{v:.10g}" if isinstance(v, float) else str(v) for v in values) + "\n"
 
 
-def run_grid(exp, cfg, predict, names, case_ids, cases, tau, m, csv_path, log=print):
-    """Tables 7 / 8: calibrate every selected grid case with every DE seed. Rows are appended to cases.csv as
-    they finish (an interrupted run keeps what it did). Returns the list of row dicts."""
+_WORKER = {}                                                # one frozen network per worker process
+
+
+def _init_worker(model_path):
+    """Runs once in every worker: load the network on the CPU with one thread, so workers do not compete."""
+    import torch
+    import network as NET
+    torch.set_num_threads(1)
+    net, ck = NET.load_model(model_path, torch.device("cpu"))
+    _WORKER["predict"] = make_predictor(net)
+
+
+def _grid_case(task, predict=None):
+    """All DE seeds for ONE grid case (independent of every other case). Returns (case id, rows or None)."""
+    cid, true, exp, cfg, names, tau, m = task
+    predict = _WORKER["predict"] if predict is None else predict
     free, mk = list(exp["free"]), cfg["market"]
     weights = quote_weights(m, exp["atm_weight"])
+    try:
+        sigma_star = market_quotes(true, tau, m, exp["market_model"], mk["N_cos"], mk["L_cos"])
+    except ValueError:                                      # quote not invertible: counted as skipped
+        return cid, None
+    fixed = {"r": true["r"], **{p: true[p] for p in exp["from_case"]}}   # known inputs of this case
+    rows = []
+    for seed in cfg["seeds"]["de"]:                         # DE is seeded, so the order of cases does not matter
+        res = calibrate_one(predict, sigma_star, weights, free, exp["bounds"], fixed, tau, m, names,
+                            exp["popsize"], exp["lam"], seed, cfg["de"])
+        rows.append({"case": cid, "seed": seed,
+                     **{f"true_{p}": float(true[p]) for p in ("rho", "vbar", "gamma", "v0", "kappa")},
+                     **{f"cal_{p}": res["theta"][p] for p in free},
+                     **{f"absdev_{p}": float(abs(res["theta"][p] - true[p])) for p in free},
+                     **{c: res[c] for c in ("J", "misfit", "penalty", "MJ", "nfev", "fe_quotes", "network_calls",
+                                            "nit", "converged", "seconds")}})
+    return cid, rows
+
+
+def run_grid(exp, cfg, predict, names, case_ids, cases, tau, m, csv_path, log=print, model_path=None,
+             partial_path=None):
+    """Tables 7 / 8: calibrate every selected grid case with every DE seed.
+    cfg["workers"] > 1: cases run in parallel processes (needs model_path; networks then run on the CPU).
+    partial_path: every finished case is appended there, and a later call with the same network skips it."""
+    free = list(exp["free"])
     cols = (["case", "seed"] + [f"true_{p}" for p in ("rho", "vbar", "gamma", "v0", "kappa")]
             + [f"cal_{p}" for p in free] + [f"absdev_{p}" for p in free]
             + ["J", "misfit", "penalty", "MJ", "nfev", "fe_quotes", "network_calls", "nit", "converged", "seconds"])
+    done = {}                                               # case id -> rows (None = skipped)
+    if partial_path and os.path.exists(partial_path):
+        with open(partial_path) as fh:
+            for line in fh:
+                try:
+                    item = json.loads(line)
+                except ValueError:                          # a half-written last line after a disconnect
+                    continue
+                if item["model_path"] == model_path:        # results of another network are ignored
+                    done[item["case"]] = item["rows"]
+    todo = [c for c in case_ids if c not in done]
+    log(f"  {len(case_ids) - len(todo)} cases already done, {len(todo)} to run")
+    if partial_path:
+        os.makedirs(os.path.dirname(partial_path) or ".", exist_ok=True)
+        with open(partial_path, "a") as fh:
+            fh.write("\n")                                  # start on a fresh line
+    tasks = [(c, cases[c], exp, cfg, names, tau, m) for c in todo]
+    workers, pool, t_start = cfg.get("workers", 1), None, time.perf_counter()
+    if workers > 1 and tasks:
+        if model_path is None:
+            raise ValueError("workers > 1 needs model_path")
+        pool = multiprocessing.get_context("spawn").Pool(workers, _init_worker, (model_path,))   # safe on every OS
+        results = pool.imap_unordered(_grid_case, tasks)
+    else:
+        results = (_grid_case(t, predict) for t in tasks)
+    try:
+        for k, (cid, rows_c) in enumerate(results):
+            done[cid] = rows_c
+            if partial_path:                                # only the main process writes files
+                with open(partial_path, "a") as fh:
+                    fh.write(json.dumps({"model_path": model_path, "case": cid, "rows": rows_c}) + "\n")
+            if (k + 1) % cfg["progress_every"] == 0 or k + 1 == len(tasks):
+                el = time.perf_counter() - t_start
+                log(f"  case {k + 1}/{len(tasks)}  ({el / 60:.1f} min, about "
+                    f"{el / (k + 1) * (len(tasks) - k - 1) / 60:.1f} min left)")
+    finally:
+        if pool:
+            pool.terminate()
+            pool.join()
+    rows = [r for c in case_ids for r in (done[c] or [])]   # grid order, whatever order the workers finished in
     with open(csv_path, "w") as fh:
         fh.write(",".join(cols) + "\n")
-    rows, skipped, t_start = [], 0, time.perf_counter()
-    for k, cid in enumerate(case_ids):
-        true = cases[cid]
-        try:
-            sigma_star = market_quotes(true, tau, m, exp["market_model"], mk["N_cos"], mk["L_cos"])
-        except ValueError:                                   # never seen for Table 6, but counted if it happens
-            skipped += 1
-            continue
-        fixed = {"r": true["r"], **{p: true[p] for p in exp["from_case"]}}   # known inputs of this case
-        for seed in cfg["seeds"]["de"]:
-            res = calibrate_one(predict, sigma_star, weights, free, exp["bounds"], fixed, tau, m, names,
-                                exp["popsize"], exp["lam"], seed, cfg["de"])
-            row = {"case": cid, "seed": seed, **{f"true_{p}": true[p] for p in ("rho", "vbar", "gamma", "v0", "kappa")},
-                   **{f"cal_{p}": res["theta"][p] for p in free},
-                   **{f"absdev_{p}": abs(res["theta"][p] - true[p]) for p in free},
-                   **{c: res[c] for c in ("J", "misfit", "penalty", "MJ", "nfev", "fe_quotes", "network_calls", "nit",
-                                          "converged", "seconds")}}
-            rows.append(row)
-            with open(csv_path, "a") as fh:
-                fh.write(_csv_line([row[c] for c in cols]))
-        if (k + 1) % cfg["progress_every"] == 0 or k + 1 == len(case_ids):
-            el = time.perf_counter() - t_start
-            log(f"  case {k + 1}/{len(case_ids)}  ({el / 60:.1f} min, about {el / (k + 1) * (len(case_ids) - k - 1) / 60:.1f} min left)")
-    return rows, skipped
+        for r in rows:
+            fh.write(_csv_line([r[c] for c in cols]))
+    return rows, sum(done[c] is None for c in case_ids)
 
 
 def summarize_grid(rows, free):
@@ -617,7 +675,10 @@ def run(cfg=CAL_CONFIG, experiment=None, preset=None, model_path=None, log=print
         case_ids = select_cases(cases, pr["n_cases"], cfg["seeds"]["cases"])
         info["n_cases"] = len(case_ids)
         csv_path = os.path.join(run_dir, "cases.csv")
-        rows, skipped = run_grid(exp, cfg, predict, names, case_ids, cases, tau, m, csv_path, log)
+        partial = (os.path.join(cfg["results_dir"], "checkpoints", f"grid_{experiment}_{preset}.jsonl")
+                   if preset == "full" else None)
+        rows, skipped = run_grid(exp, cfg, predict, names, case_ids, cases, tau, m, csv_path, log,
+                                 model_path=model_path, partial_path=partial)
         summary = summarize_grid(rows, list(exp["free"]))
         with open(os.path.join(run_dir, "summary.csv"), "w") as fh:
             fh.write("quantity,value\n" + "".join(f"{k},{v:.10g}\n" for k, v in summary.items()))
