@@ -1,23 +1,10 @@
-"""network.py - Block C: the forward pass of the CaNN (training + prediction/testing).
+"""network.py - the forward pass: train the IV network, then test it frozen [Sect. 3.2, 4.2, Table 2, Table 4].
 
-What this file does (paper p.2, p.9-10, Sect. 3.2 and 4.2):
-    1. TRAINING (offline, once): learn the weights of an MLP that maps
-           Heston: (r, rho, kappa, vbar, gamma, v0, tau, m)                   -> Black-Scholes implied vol   [p.18]
-           Bates : the same 8 + (lambdaJ, muJ, nuJ2)  (11 inputs, our order)   -> implied vol               [p.8, p.23]
-       by supervised learning on the data set written by data_gen.py (MSE loss, Adam, LR halving).
-    2. PREDICTION / TESTING: freeze the weights and evaluate the network on data it never saw (the test split),
-       reported as in Table 4 (MSE, MAE, MAPE, R^2).
-    3. CALIBRATION (NOT in this file, see calibrate.py): the frozen network from step 1 is reused, and the INPUT
-       parameters become the unknowns [p.9-10, Fig. 2(b)]. This file provides load_model() / predict_iv() / freeze()
-       for that.
+Heston: (r, rho, kappa, vbar, gamma, v0, tau, m) -> implied vol [p.18]. Bates: the same 8 + (lambdaJ, muJ, nuJ2).
+calibrate.py reuses the frozen network through load_model() and predict_iv() [p.9-10, Fig. 2(b)].
 
-Run:  python network.py                 (demo preset, Heston)
-      python network.py demo bates      python network.py full heston      python network.py full bates
-Needs the data file first:  python data_gen.py demo  /  python data_gen.py demo bates  (etc.)
-
-Every run writes a NEW folder  results/network_<model>_<preset>_<YYYY-MM-DD_HH-MM-SS>/  with
-      model.pt, training_log.csv, report.txt, loss_curve.png, test_pred_vs_true.png
-and updates results/network_<model>_<preset>_LATEST.txt with the path of the newest run.
+Run:  python network.py [demo|full] [heston|bates]      (needs the data file from data_gen.py)
+Each run writes results/network_<model>_<preset>_<date>/ and updates results/network_<model>_<preset>_LATEST.txt.
 """
 import os
 import sys
@@ -30,228 +17,211 @@ import numpy as np
 import torch
 import torch.nn as nn
 import matplotlib
-matplotlib.use("Agg")                                   # draw to files only, no window needed
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-from data_gen import CONFIG as DATA_CONFIG, get_ranges  # the sampling box = the domain the network is trained on
+from data_gen import CONFIG as DATA_CONFIG, get_ranges
 
-# =============================== CONFIG (one place) ===============================
+# =============================== CONFIG ===============================
 NET_CONFIG = {
-    # ---- which model / preset (command line overrides these) ----
-    "model": "heston",                                  # our choice: default Heston (Bates via "python network.py demo bates")
-    "preset": "demo",                                   # our choice: quick demo first, full later
+    "model": "heston",                                  # default model
+    "preset": "demo",                                   # default preset
     "presets": {
-        "demo": {"epochs": 200,  "lr_halve_every": 25,  "data_preset": "demo"},   # our choice (NOT IN PAPER): CPU-friendly
+        "demo": {"epochs": 200,  "lr_halve_every": 25,  "data_preset": "demo"},   # quick run on a CPU
         "full": {"epochs": 8000, "lr_halve_every": 500, "data_preset": "full", "checkpoint": True},   # paper [p.18]: 8000 epochs, LR halved every 500
     },
-    # ---- architecture: paper [Table 2, p.17] ----
     "hidden_layers": 4,                                 # paper [Table 2]: 4 hidden layers
     "neurons": 200,                                     # paper [Table 2]: 200 neurons each layer
-    # activation ReLU [Table 2]; dropout 0.0 [Table 2, p.9]; no batch normalization [Table 2];
-    # linear output layer [p.17]; Glorot uniform initialization [Table 2]. These are fixed in IVNet, not options.
-    "bias_init": "zeros",                               # NOT IN PAPER: our choice (Keras default next to Glorot uniform)
-    # ---- training: paper [Table 2, p.11, p.17-18] ----
+    # fixed in IVNet: ReLU, dropout 0, no batch norm, Glorot uniform [Table 2]; linear output layer [p.17]
+    "bias_init": "zeros",                               # zero biases (Keras default with Glorot uniform)
     "batch_size": 1024,                                 # paper [Table 2]: 1024
-    "lr_init": 1e-3,                                    # NOT IN PAPER: our choice (standard Adam default, Kingma & Ba = paper ref [23])
+    "lr_init": 1e-3,                                    # Adam default (Kingma & Ba, paper ref [23])
     "lr_factor": 0.5,                                   # paper [p.18]: "the learning rate is halved"
-    "dtype": "float32",                                 # paper [Table 4 caption]: "default float type is float32 on the GPU"
-    "input_scaling": "minmax_box",                      # NOT IN PAPER: our choice, (x - lo)/(hi - lo) with the data_gen sampling box
-    # ---- seeds: weight init uses data_gen's global seed so the project keeps ONE seed for torch ----
-    "seed_init": DATA_CONFIG["seeds"]["global"],        # our choice: 42 (same as data_gen)
-    "seed_shuffle": 789,                                # our choice: order of mini-batches in each epoch
-    # ---- bookkeeping (all our choice) ----
-    "eval_batch": 65536,                                # rows per forward pass when predicting (memory only, no effect on numbers)
-    "save_every": 100,                                   # our choice: epochs between saves
-    "log_every": 10,                                    # print a progress line every 10 epochs
-    "results_dir": "results",                           # project rule: figures/tables for Viktor go here
-    # ---- reference numbers, only for the report (Heston, full paper setup) ----
+    "dtype": "float32",                                 # paper [Table 4 caption]: float32 on the GPU
+    "input_scaling": "minmax_box",                      # (x - lo)/(hi - lo) on the sampling box, inside IVNet
+    "seed_init": DATA_CONFIG["seeds"]["global"],        # same seed as data_gen
+    "seed_shuffle": 789,                                # mini-batch order
+    "eval_batch": 65536,                                # rows per forward pass when predicting (memory only)
+    "save_every": 100,                                  # epochs between checkpoint saves
+    "log_every": 10,                                    # epochs between progress lines
+    "results_dir": "results",
     "paper_table4": {"train": {"MSE": 8.07e-8, "MAE": 2.15e-4, "MAPE": 5.83e-4, "R2": 0.9999936},   # paper [Table 4, p.18]
                      "test":  {"MSE": 1.23e-7, "MAE": 2.40e-4, "MAPE": 7.20e-4, "R2": 0.9999903}},
-    "paper_n_params_heston": 122_601,                   # paper [p.17]: 122,601 trainable parameters
-    "course_env": {"python": "3.12.12", "numpy": "2.0.2", "scipy": "1.16.3",   # seminar slides: the grading environment
+    "paper_n_params_heston": 122_601,                   # paper [p.17]: trainable parameters
+    "course_env": {"python": "3.12.12", "numpy": "2.0.2", "scipy": "1.16.3",   # seminar grading environment
                    "matplotlib": "3.10.0", "torch": "2.9.0"},
 }
-TORCH_DTYPE = torch.float32                             # paper [Table 4 caption]: float32
+TORCH_DTYPE = torch.float32                             # paper [Table 4 caption]
 
 
-# ============================ seeds, device, time ============================
+# ---- seeds, device, time ----
 def set_seeds(seed):
-    """Fix python, numpy and torch (CPU and every GPU) seeds."""
-    random.seed(seed)                                   # python's random module
-    np.random.seed(seed)                                # numpy legacy global generator
-    torch.manual_seed(seed)                             # torch CPU generator, and CUDA generators too
+    """Fix the python, numpy and torch (CPU and GPU) seeds."""
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
 
 
 def get_device():
-    """GPU if one is available, otherwise CPU. No code change needed either way (project rule)."""
+    """GPU if available, else CPU."""
     return torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
 def now_stamp():
-    """Local date and time, twice: for file names (no ':' allowed on Windows) and readable ISO with UTC offset."""
-    t = datetime.datetime.now().astimezone()            # local time zone of the machine (Munich: +01:00)
+    """Local time for file names (no ':' on Windows) and as ISO text."""
+    t = datetime.datetime.now().astimezone()
     return t.strftime("%Y-%m-%d_%H-%M-%S"), t.isoformat(timespec="seconds")
 
 
 def environment_line():
-    """Library versions of THIS run, and whether they match the grading environment."""
-    import scipy                                        # imported here only to read its version
+    """Library versions of this run, and whether they match the grading environment."""
+    import scipy
     have = {"python": platform.python_version(), "numpy": np.__version__, "scipy": scipy.__version__,
-            "matplotlib": matplotlib.__version__, "torch": torch.__version__.split("+")[0]}   # "2.9.0+cu126" -> "2.9.0"
+            "matplotlib": matplotlib.__version__, "torch": torch.__version__.split("+")[0]}
     want = NET_CONFIG["course_env"]
     diff = [f"{k} {have[k]} (course {want[k]})" for k in want if have[k] != want[k]]
     text = " | ".join(f"{k} {v}" for k, v in have.items())
     return text, ("matches course environment" if not diff else "DIFFERS from course environment: " + ", ".join(diff))
 
 
-# ============================ data ============================
+# ---- data ----
 def load_dataset(path, model):
-    """Read the .npz written by data_gen.save_dataset. Returns dict with X_/y_ for train/val/test (float64),
-    input names, and the data config. Checks that the file belongs to `model` and that the column order equals
-    the sampling box order (= network input order, paper [p.18] for Heston)."""
-    if not os.path.exists(path):                        # clear message instead of a numpy error
+    """Read the .npz from data_gen.py; checks the model and the input column order."""
+    if not os.path.exists(path):
         raise FileNotFoundError(f"{path} not found. Run data_gen.py first (see the header of network.py).")
-    z = np.load(path)                                   # arrays saved by np.savez_compressed
-    names = [str(s) for s in z["input_names"]]          # numpy strings -> plain python strings
-    data_cfg = json.loads(str(z["config_json"]))        # {"model", "preset", "N_cos", "L_cos", seeds}
-    if data_cfg["model"] != model:                      # e.g. a Bates file given to a Heston run
+    z = np.load(path)
+    names = [str(s) for s in z["input_names"]]
+    data_cfg = json.loads(str(z["config_json"]))
+    if data_cfg["model"] != model:
         raise ValueError(f"{path} holds model '{data_cfg['model']}', but this run is for '{model}'")
-    expected = list(get_ranges(DATA_CONFIG, model))     # input order defined in data_gen CONFIG
-    if names != expected:                               # a column swap would silently train on wrong inputs
+    expected = list(get_ranges(DATA_CONFIG, model))
+    if names != expected:                               # a column swap would train on wrong inputs
         raise ValueError(f"input order {names} != expected {expected}")
     d = {"names": names, "data_cfg": data_cfg}
     for s in ("train", "val", "test"):
-        d[f"X_{s}"] = z[f"X_{s}"]                       # (n_s, d) inputs, d = 8 Heston / 11 Bates
-        d[f"y_{s}"] = z[f"y_{s}"]                       # (n_s,)   target implied vol
+        d[f"X_{s}"] = z[f"X_{s}"]
+        d[f"y_{s}"] = z[f"y_{s}"]
     return d
 
 
 def box_bounds(model):
-    """Lower and upper ends of the sampling box, in input order. Used for the input scaling (our choice)."""
-    ranges = get_ranges(DATA_CONFIG, model)             # same dict that data_gen sampled from
-    lo = [float(ranges[k][0]) for k in ranges]          # plain floats: storable in model.pt with weights_only=True
+    """Lower and upper ends of the sampling box, in input order (for the input scaling)."""
+    ranges = get_ranges(DATA_CONFIG, model)
+    lo = [float(ranges[k][0]) for k in ranges]
     hi = [float(ranges[k][1]) for k in ranges]
     return lo, hi
 
 
-# ============================ the network (paper Eq. (10), Table 2, Fig. 6) ============================
+# ---- the network, Eq. (10), Table 2 ----
 class IVNet(nn.Module):
-    """MLP  F(x | theta) = f^(L)( ... f^(2)( f^(1)(x; theta^(1)); theta^(2)) ...; theta^(L))   [Eq. (10), p.7]
-    Architecture [Table 2, p.17]: 4 hidden layers x 200 neurons, ReLU, dropout 0, no batch norm,
-    Glorot uniform initialization, linear output layer [p.17].
-    Input : raw x = (r, rho, kappa, vbar, gamma, v0, tau, m) [p.18] (+ lambdaJ, muJ, nuJ2 for Bates), shape (batch, d).
-    Output: implied vol, shape (batch,).
-    The input scaling (x - lo)/(hi - lo) is done INSIDE the network (NOT IN PAPER, our choice), so callers
-    (training, testing, calibration) always pass raw parameters and the scaling is saved with the weights."""
+    """MLP of Eq. (10) [p.7]: 4 hidden layers x 200 neurons, ReLU, Glorot uniform, linear output [Table 2, p.17].
+    Takes raw inputs (batch, d) and returns implied vols (batch,). The min-max input scaling is done
+    inside the network, so it is saved with the weights."""
 
     def __init__(self, lo, hi, hidden_layers=4, neurons=200):
         super().__init__()
-        self.register_buffer("lo", torch.tensor(lo, dtype=TORCH_DTYPE))   # buffer: saved in state_dict, NOT trained
+        self.register_buffer("lo", torch.tensor(lo, dtype=TORCH_DTYPE))   # saved with the weights, not trained
         self.register_buffer("hi", torch.tensor(hi, dtype=TORCH_DTYPE))
-        layers, width_in = [], len(lo)                  # first layer reads d = 8 (Heston) or 11 (Bates) inputs
-        for _ in range(hidden_layers):                  # paper [Table 2]: 4 hidden layers
-            layers += [nn.Linear(width_in, neurons), nn.ReLU()]   # weighted sum + bias, then ReLU [Eq. (11), Table 2]
-            width_in = neurons                          # paper [Table 2]: 200 neurons in each layer
-        layers.append(nn.Linear(width_in, 1))           # paper [p.17]: linear output (regression) layer, 1 number = IV
-        self.mlp = nn.Sequential(*layers)               # composite function of Eq. (10)
+        layers, width_in = [], len(lo)
+        for _ in range(hidden_layers):
+            layers += [nn.Linear(width_in, neurons), nn.ReLU()]
+            width_in = neurons
+        layers.append(nn.Linear(width_in, 1))           # linear output layer [p.17]
+        self.mlp = nn.Sequential(*layers)
         for layer in self.mlp:
             if isinstance(layer, nn.Linear):
-                nn.init.xavier_uniform_(layer.weight)   # paper [Table 2]: Glorot_uniform, U(-a, a), a = sqrt(6/(fan_in+fan_out))
-                nn.init.zeros_(layer.bias)              # NOT IN PAPER: our choice, biases start at 0
+                nn.init.xavier_uniform_(layer.weight)   # Glorot uniform [Table 2]
+                nn.init.zeros_(layer.bias)              # zero biases
 
     def scale(self, x):
-        """Map the sampling box to [0,1]^d (our choice). Works on any batch shape (..., d)."""
+        """Map the sampling box to [0, 1]^d."""
         return (x - self.lo) / (self.hi - self.lo)
 
     def forward(self, x):
-        return self.mlp(self.scale(x)).squeeze(-1)      # (batch, 1) -> (batch,), so it matches y directly
+        return self.mlp(self.scale(x)).squeeze(-1)
 
 
 def count_parameters(net):
-    """Number of TRAINABLE weights and biases. Paper [p.17]: 122,601 for the 8-input Heston network."""
-    return sum(p.numel() for p in net.parameters() if p.requires_grad)   # buffers lo, hi are not parameters
+    """Number of trainable weights and biases. Paper [p.17]: 122,601 for Heston."""
+    return sum(p.numel() for p in net.parameters() if p.requires_grad)
 
 
 def build_network(model, cfg=NET_CONFIG):
-    """IVNet for `model` with the sampling box of that model as input scaling."""
+    """IVNet with the sampling box of `model` as input scaling."""
     lo, hi = box_bounds(model)
     return IVNet(lo, hi, cfg["hidden_layers"], cfg["neurons"])
 
 
-# ============================ prediction phase (frozen network) ============================
+# ---- prediction with the frozen network ----
 def freeze(net):
-    """Prediction / calibration phase [p.2, p.9]: hidden layers are 'kept unchanged (frozen)'."""
+    """Prediction / calibration phase: weights are kept fixed [p.2, p.9]."""
     for p in net.parameters():
-        p.requires_grad_(False)                         # no gradients for the weights any more
-    return net.eval()                                   # eval mode (no effect here: no dropout / batch norm, but correct)
+        p.requires_grad_(False)
+    return net.eval()
 
 
 def predict_iv(net, X, batch=None):
-    """Forward pass without learning: implied vols for raw inputs X (n, d) numpy. Returns numpy float64 (n,).
-    Used for validation, testing (Table 4) and as the fast pricer."""
+    """Implied vols for raw inputs X (n, d), no gradients. Returns numpy float64 (n,)."""
     batch = batch or NET_CONFIG["eval_batch"]
-    device = next(net.parameters()).device              # run where the network lives (CPU or GPU)
+    device = next(net.parameters()).device
     was_training = net.training
     net.eval()
     out = []
-    with torch.no_grad():                               # no graph is built: faster, less memory
+    with torch.no_grad():
         for i in range(0, len(X), batch):
-            xb = torch.as_tensor(X[i:i + batch], dtype=TORCH_DTYPE, device=device)   # float64 -> float32
-            out.append(net(xb).double().cpu().numpy())  # back to float64 numpy for the metrics
-    net.train(was_training)                             # leave the mode as we found it
+            xb = torch.as_tensor(X[i:i + batch], dtype=TORCH_DTYPE, device=device)
+            out.append(net(xb).double().cpu().numpy())
+    net.train(was_training)
     return np.concatenate(out) if out else np.empty(0)
 
 
-# ============================ metrics (Table 4 caption) ============================
 def iv_metrics(y, yhat):
-    """MSE, MAE, MAPE as defined in the Table 4 caption [p.18]; R^2 = 1 - SS_res/SS_tot
-    (R^2 is reported in Table 4 but its formula is NOT IN PAPER: standard definition)."""
+    """MSE, MAE, MAPE as in the Table 4 caption [p.18]; R^2 = 1 - SS_res/SS_tot (standard definition)."""
     y, yhat = np.asarray(y, dtype=np.float64), np.asarray(yhat, dtype=np.float64)
     err = y - yhat
-    return {"MSE": float(np.mean(err**2)),                               # (1/n) sum (y - yhat)^2
-            "MAE": float(np.mean(np.abs(err))),                          # (1/n) sum |y - yhat|
-            "MAPE": float(np.mean(np.abs(err) / y)),                     # (1/n) sum |y - yhat| / y   (IV > 0 always)
+    return {"MSE": float(np.mean(err**2)),
+            "MAE": float(np.mean(np.abs(err))),
+            "MAPE": float(np.mean(np.abs(err) / y)),
             "R2": float(1.0 - np.sum(err**2) / np.sum((y - y.mean())**2))}
 
 
-# ============================ training phase (offline, once) ============================
+# ---- training ----
 def train_network(net, X_train, y_train, X_val, y_val, epochs, lr_halve_every, cfg=NET_CONFIG,
                   csv_path=None, log=print, ckpt_path=None):
-    """Supervised training, Eq. (13) p.7: MSE loss [p.11, p.17], Adam, batch 1024 [Table 2], learning rate halved
-    every `lr_halve_every` epochs [p.18]. Returns history: list of dicts (epoch, lr, train_mse, val_mse, seconds).
-    Every cfg["save_every"] epochs (our choice) the CSV log is written, and with ckpt_path the full training state
-    is saved, so that calling again with the same ckpt_path continues where the last save stopped."""
+    """Supervised training, Eq. (13) p.7: MSE loss, Adam, batch 1024 [Table 2], learning rate halved every
+    `lr_halve_every` epochs [p.18]. With ckpt_path the full training state is saved every cfg["save_every"]
+    epochs, and a second call with the same ckpt_path continues from there. Returns the per-epoch history."""
     device = next(net.parameters()).device
-    Xtr = torch.as_tensor(X_train, dtype=TORCH_DTYPE, device=device)     # whole training set on the device once
+    Xtr = torch.as_tensor(X_train, dtype=TORCH_DTYPE, device=device)
     ytr = torch.as_tensor(y_train, dtype=TORCH_DTYPE, device=device)
-    Xva = torch.as_tensor(X_val, dtype=TORCH_DTYPE, device=device)       # validation stays on the device too
-    yva = torch.as_tensor(y_val, dtype=torch.float64, device=device)     # float64 for the metric
+    Xva = torch.as_tensor(X_val, dtype=TORCH_DTYPE, device=device)
+    yva = torch.as_tensor(y_val, dtype=torch.float64, device=device)
     n, bs = len(Xtr), cfg["batch_size"]
-    opt = torch.optim.Adam(net.parameters(), lr=cfg["lr_init"],          # paper [Table 2]: Adam; lr0 = our choice
-                           fused=(device.type == "cuda"))                # same update, fewer GPU calls
-    sched = torch.optim.lr_scheduler.StepLR(opt, step_size=lr_halve_every, gamma=cfg["lr_factor"])   # halving [p.18]
+    opt = torch.optim.Adam(net.parameters(), lr=cfg["lr_init"],
+                           fused=(device.type == "cuda"))
+    sched = torch.optim.lr_scheduler.StepLR(opt, step_size=lr_halve_every, gamma=cfg["lr_factor"])
     loss_fn = nn.MSELoss()
-    gen = torch.Generator().manual_seed(cfg["seed_shuffle"])             # own generator: batch order is reproducible
+    gen = torch.Generator().manual_seed(cfg["seed_shuffle"])             # own generator: reproducible batch order
     setup = [n, bs, cfg["lr_init"], cfg["lr_factor"], lr_halve_every, cfg["seed_shuffle"]]
     history, done, seconds_before = [], 0, 0.0
 
-    if ckpt_path and os.path.exists(ckpt_path):                          # ---- resume ----
-        ck = torch.load(ckpt_path, map_location="cpu", weights_only=True)   # generator state must be on the CPU
-        if ck["setup"] != setup:                                         # never mix two different runs
+    if ckpt_path and os.path.exists(ckpt_path):                          # resume
+        ck = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+        if ck["setup"] != setup:
             raise ValueError(f"checkpoint belongs to another setup: {ck['setup']} != {setup}")
         if ck["epoch"] > epochs:
             raise ValueError(f"checkpoint is already at epoch {ck['epoch']} > {epochs}")
-        net.load_state_dict(ck["net"])                                   # weights
-        opt.load_state_dict(ck["opt"])                                   # Adam's running averages
-        sched.load_state_dict(ck["sched"])                               # position in the lr schedule
-        gen.set_state(ck["gen"])                                         # same future batch orders
+        net.load_state_dict(ck["net"])
+        opt.load_state_dict(ck["opt"])
+        sched.load_state_dict(ck["sched"])
+        gen.set_state(ck["gen"])
         history, done = ck["history"], ck["epoch"]
-        seconds_before = history[-1]["seconds"]                          # keep the total training time
+        seconds_before = history[-1]["seconds"]
         log(f"  resumed after epoch {done}")
 
     def save(epoch):
         if csv_path:
-            with open(csv_path, "w") as f:                               # whole history, including before a resume
+            with open(csv_path, "w") as f:
                 f.write("epoch,lr,train_mse,val_mse,seconds\n")
                 for h in history:
                     f.write(f"{h['epoch']},{h['lr']:.6e},{h['train_mse']:.6e},{h['val_mse']:.6e},{h['seconds']:.2f}\n")
@@ -259,24 +229,24 @@ def train_network(net, X_train, y_train, X_val, y_val, epochs, lr_halve_every, c
             os.makedirs(os.path.dirname(ckpt_path) or ".", exist_ok=True)
             torch.save({"setup": setup, "epoch": epoch, "net": net.state_dict(), "opt": opt.state_dict(),
                         "sched": sched.state_dict(), "gen": gen.get_state(), "history": history}, ckpt_path + ".tmp")
-            os.replace(ckpt_path + ".tmp", ckpt_path)                    # swap in only a completely written file
+            os.replace(ckpt_path + ".tmp", ckpt_path)                    # never leave a half-written checkpoint
 
     t0 = time.perf_counter()
     for epoch in range(done + 1, epochs + 1):
         net.train()
-        perm = torch.randperm(n, generator=gen).to(device)               # new random order of rows each epoch
-        loss_sum = torch.zeros((), dtype=torch.float64, device=device)   # summed on the device
-        for start in range(0, n, bs):                                    # mini-batches [p.11]
+        perm = torch.randperm(n, generator=gen).to(device)
+        loss_sum = torch.zeros((), dtype=torch.float64, device=device)
+        for start in range(0, n, bs):
             idx = perm[start:start + bs]
-            opt.zero_grad(set_to_none=True)                              # forget the previous batch's gradients
-            loss = loss_fn(net(Xtr[idx]), ytr[idx])                      # forward pass + MSE on this batch
-            loss.backward()                                              # chain rule through Eq. (10) [p.8]
-            opt.step()                                                   # Adam update
-            loss_sum += loss.detach() * len(idx)                         # no .item() here: no wait per batch
-        lr_used = opt.param_groups[0]["lr"]                              # learning rate used in THIS epoch
+            opt.zero_grad(set_to_none=True)
+            loss = loss_fn(net(Xtr[idx]), ytr[idx])
+            loss.backward()
+            opt.step()
+            loss_sum += loss.detach() * len(idx)
+        lr_used = opt.param_groups[0]["lr"]
         sched.step()
         net.eval()
-        with torch.no_grad():                                            # generalization check [p.10]
+        with torch.no_grad():
             val_mse = torch.mean((net(Xva).double() - yva) ** 2).item()
         row = {"epoch": epoch, "lr": float(lr_used), "train_mse": loss_sum.item() / n,
                "val_mse": val_mse, "seconds": seconds_before + time.perf_counter() - t0}
@@ -289,34 +259,33 @@ def train_network(net, X_train, y_train, X_val, y_val, epochs, lr_halve_every, c
     return history
 
 
-# ============================ save / load ============================
+# ---- save / load ----
 def save_model(net, path, model, names, meta):
-    """Weights + everything needed to rebuild the network (architecture, input order, scaling box)."""
-    torch.save({"state_dict": net.state_dict(),                          # weights, biases, and the buffers lo, hi
+    """Weights plus everything needed to rebuild the network (architecture, input order, scaling box)."""
+    torch.save({"state_dict": net.state_dict(),
                 "model": model, "input_names": list(names),
                 "lo": net.lo.tolist(), "hi": net.hi.tolist(),
                 "hidden_layers": NET_CONFIG["hidden_layers"], "neurons": NET_CONFIG["neurons"],
-                "meta_json": json.dumps(meta)}, path)                    # plain types only: loadable with weights_only=True
+                "meta_json": json.dumps(meta)}, path)
 
 
 def load_model(path, device=None):
-    """Rebuild a trained network from model.pt, FROZEN (ready for testing or calibration).
-    Returns (net, checkpoint dict)."""
+    """Rebuild a trained network from model.pt, frozen. Returns (net, checkpoint dict)."""
     device = device or get_device()
-    ck = torch.load(path, map_location=device, weights_only=True)        # weights_only: safe loading (torch >= 2.6 default)
+    ck = torch.load(path, map_location=device, weights_only=True)
     net = IVNet(ck["lo"], ck["hi"], ck["hidden_layers"], ck["neurons"]).to(device)
-    net.load_state_dict(ck["state_dict"])                                # exact trained weights
+    net.load_state_dict(ck["state_dict"])
     return freeze(net), ck
 
 
-# ============================ figures ============================
-INK, INK2, GRID, SURFACE = "#0b0b0b", "#52514e", "#e3e2de", "#fcfcfb"  # same chart style as data_gen.make_figure
-C1, C2 = "#2a78d6", "#eb6834"                                          # categorical slots 1 and 2 (as in data_gen)
+# ---- figures ----
+INK, INK2, GRID, SURFACE = "#0b0b0b", "#52514e", "#e3e2de", "#fcfcfb"
+C1, C2 = "#2a78d6", "#eb6834"
 
 
 def _style(ax):
     ax.set_facecolor(SURFACE)
-    ax.grid(True, color=GRID, linewidth=0.6)                             # recessive grid
+    ax.grid(True, color=GRID, linewidth=0.6)
     ax.set_axisbelow(True)
     for s in ("top", "right"):
         ax.spines[s].set_visible(False)
@@ -324,14 +293,14 @@ def _style(ax):
 
 
 def make_figures(history, y_test, yhat_test, run_dir, title):
-    """loss_curve.png: train / val MSE per epoch (log scale). test_pred_vs_true.png: prediction vs truth + errors."""
+    """loss_curve.png (train / val MSE per epoch) and test_pred_vs_true.png (prediction vs truth, errors)."""
     ep = [h["epoch"] for h in history]
     fig, ax = plt.subplots(figsize=(7.5, 4.2), facecolor=SURFACE)
     _style(ax)
     for key, c, lab in (("train_mse", C1, "train"), ("val_mse", C2, "validation")):
         v = [h[key] for h in history]
         ax.plot(ep, v, color=c, linewidth=2, label=lab)
-        ax.text(ep[-1], v[-1], f"  {lab}", color=INK2, fontsize=8, va="center")   # direct label at the line end
+        ax.text(ep[-1], v[-1], f"  {lab}", color=INK2, fontsize=8, va="center")
     ax.set_yscale("log")
     ax.set_xlabel("epoch", color=INK)
     ax.set_ylabel("MSE of implied vol (log scale)", color=INK)
@@ -347,7 +316,7 @@ def make_figures(history, y_test, yhat_test, run_dir, title):
         _style(a)
     a1.scatter(y_test, yhat_test, s=8, color=C1, alpha=0.5, linewidths=0)
     lim = [min(y_test.min(), yhat_test.min()), max(y_test.max(), yhat_test.max())]
-    a1.plot(lim, lim, color=INK2, linestyle="--", linewidth=1)          # perfect prediction line y = yhat
+    a1.plot(lim, lim, color=INK2, linestyle="--", linewidth=1)
     a1.set_xlabel("true IV (COS + Brent)", color=INK)
     a1.set_ylabel("network IV", color=INK)
     a1.set_title(f"Test set: network vs true ({len(y_test)} rows)", color=INK, fontsize=10, loc="left")
@@ -362,9 +331,9 @@ def make_figures(history, y_test, yhat_test, run_dir, title):
     return p1, p2
 
 
-# ============================ report ============================
+# ---- report ----
 def write_report(path, info, metrics, worst):
-    """Plain-text record of the run: times, environment, data, network, training settings, Table 4 style results."""
+    """Plain-text record of the run, with the Table 4 measures."""
     L = [f"NETWORK REPORT (forward pass: training + prediction/testing)   run {info['run_id']}",
          f"started              : {info['start_iso']}",
          f"finished             : {info['end_iso']}",
@@ -404,9 +373,9 @@ def write_report(path, info, metrics, worst):
     return "\n".join(L)
 
 
-# ============================ main ============================
+# ---- main ----
 def run(cfg=NET_CONFIG, preset=None, model=None, data_path=None):
-    """Full forward pass for one model and preset: load data, train, freeze, test, save. Returns (run_dir, metrics)."""
+    """Load data, train, freeze, test, save, for one model and preset. Returns (run_dir, metrics)."""
     model = model or cfg["model"]
     preset = preset or cfg["preset"]
     pr = cfg["presets"][preset]
@@ -414,36 +383,36 @@ def run(cfg=NET_CONFIG, preset=None, model=None, data_path=None):
     t_start = time.perf_counter()
     data_path = data_path or os.path.join(DATA_CONFIG["data_dir"], f"{model}_iv_{pr['data_preset']}.npz")
     run_id = f"network_{model}_{preset}_{stamp}"
-    run_dir = os.path.join(cfg["results_dir"], run_id)  # one new folder per run: nothing is ever overwritten
+    run_dir = os.path.join(cfg["results_dir"], run_id)  # new folder per run, nothing is overwritten
     os.makedirs(run_dir, exist_ok=True)
 
     set_seeds(cfg["seed_init"])                         # before building the net: fixes the Glorot draws
     device = get_device()
     d = load_dataset(data_path, model)
     net = build_network(model, cfg).to(device)
-    n_params = count_parameters(net)                    # count now: after freeze() requires_grad is False everywhere
+    n_params = count_parameters(net)                    # before freeze(), which turns requires_grad off
     env, env_check = environment_line()
     print(f"run {run_id}\n  {env}  device {device}\n  {env_check}\n  data {data_path}: "
           f"train {len(d['X_train'])}, val {len(d['X_val'])}, test {len(d['X_test'])}, inputs {len(d['names'])}\n"
           f"  trainable parameters {n_params:,}")
 
-    # ---- 1. TRAINING (offline) ----
+    # 1. training (offline)
     csv_path = os.path.join(run_dir, "training_log.csv")
-    ckpt = (os.path.join(cfg["results_dir"], "checkpoints", f"{model}_{preset}.pt")   # full preset only:
-            if pr.get("checkpoint") else None)                       # demo always starts fresh
+    ckpt = (os.path.join(cfg["results_dir"], "checkpoints", f"{model}_{preset}.pt")
+            if pr.get("checkpoint") else None)
     history = train_network(net, d["X_train"], d["y_train"], d["X_val"], d["y_val"],
                             pr["epochs"], pr["lr_halve_every"], cfg, csv_path, ckpt_path=ckpt)
-    train_s = history[-1]["seconds"]                  # includes time before a resume
+    train_s = history[-1]["seconds"]
 
-    # ---- 2. PREDICTION / TESTING (frozen) ----
+    # 2. testing with the frozen network
     freeze(net)
     yhat = {s: predict_iv(net, d[f"X_{s}"]) for s in ("train", "val", "test")}
     metrics = {s: iv_metrics(d[f"y_{s}"], yhat[s]) for s in ("train", "val", "test")}
-    i = int(np.argmax(np.abs(yhat["test"] - d["y_test"])))           # the single worst test prediction
+    i = int(np.argmax(np.abs(yhat["test"] - d["y_test"])))
     worst = {"abs_err": float(abs(yhat["test"][i] - d["y_test"][i])), "y": float(d["y_test"][i]),
              "yhat": float(yhat["test"][i]), "x": d["X_test"][i]}
 
-    # ---- 3. SAVE ----
+    # 3. save
     model_path = os.path.join(run_dir, "model.pt")
     save_model(net, model_path, model, d["names"],
                {"run_id": run_id, "preset": preset, "data_path": data_path, "data_cfg": d["data_cfg"],
@@ -461,7 +430,7 @@ def run(cfg=NET_CONFIG, preset=None, model=None, data_path=None):
             "seed_shuffle": cfg["seed_shuffle"], "files": [model_path, csv_path, rep_path, *figs]}
     report = write_report(rep_path, info, metrics, worst)
     with open(os.path.join(cfg["results_dir"], f"network_{model}_{preset}_LATEST.txt"), "w") as f:
-        f.write(run_dir + "\n")                         # calibrate.py can read the newest model path from here
+        f.write(run_dir + "\n")                         # calibrate.py reads the newest model path from here
     print(report)
     return run_dir, metrics
 

@@ -1,18 +1,8 @@
-"""main.py - single entry point: runs the whole CaNN pipeline in the paper's order.
-
-    python main.py          demo preset: everything from scratch, CPU-friendly (minutes)
-    python main.py demo     same
-    python main.py full     paper settings [p.17-20]; REUSES every output that already exists (data file, trained
-                            network, calibration run of the 'full' preset), because those take hours on a CPU
-
-Order (each step is one existing module; main.py adds no maths of its own):
-    1. data_gen.py      Heston and Bates training data       (COS + Brent, LHS, 80/10/10)   [p.17-18, Table 3]
-    2. network.py       train + test the two IV networks      (forward pass)                 [Table 2, p.18, Table 4]
-    3. calibrate.py     heston3, heston5, hessian, bates_on_heston, bates  (backward pass)    [Tables 7-11, Figs. 8-9]
-    4. experiments.py   Figs. 3-5 and the ours-vs-paper summary for the report               [p.14-16]
-
-Seeds are fixed inside each module's own config (one place per block); main.py does not change them.
-A log of every step (time, status, output folder) is written to results/main_<preset>_<YYYY-MM-DD_HH-MM-SS>.txt.
+"""main.py - single entry point: the whole CaNN pipeline in the paper's order, one module per step:
+data_gen.py (training data [p.17-18, Table 3]) -> network.py (forward pass [Table 2, Table 4]) -> calibrate.py
+(backward pass [Tables 7-11, Figs. 8-9]) -> experiments.py (Figs. 3-5 and the ours-vs-paper summary).
+Run: python main.py [demo|full]   demo = every step from scratch (CPU, minutes); full = paper settings [p.17-20],
+reusing every full output that already exists. Seeds stay in each module's config. Log: results/main_<preset>_<date-time>.txt
 """
 import os
 import sys
@@ -24,12 +14,12 @@ import experiments
 from calibrate import now_stamp
 
 MODELS = ("heston", "bates")                                       # paper Sect. 4.2-4.3 (Heston), 4.4 (Bates)
-EXPERIMENTS = ("heston3", "heston5", "hessian", "bates_on_heston", "bates")   # paper order (our decision)
+EXPERIMENTS = ("heston3", "heston5", "hessian", "bates_on_heston", "bates")   # paper order
 RESULTS_DIR = "results"
 PRESETS = ("demo", "full")
 
 
-# ============================ what exists already (used only by 'full') ============================
+# ---- what exists already (used only by 'full') ----
 def data_path(model, preset):
     """The .npz that data_gen.py writes for this model and preset."""
     return os.path.join(data_gen.CONFIG["data_dir"], f"{model}_iv_{preset}.npz")
@@ -45,8 +35,8 @@ def trained_model_path(model, preset, results_dir=RESULTS_DIR):
 
 
 def plan(preset, results_dir=RESULTS_DIR):
-    """List of (step name, kind, args, reuse note). reuse note None = run it; text = skip and reuse that output.
-    demo: never reuse (fast, and a fresh run shows the code works end to end). full: reuse what exists."""
+    """List of (step name, kind, args, reuse note); reuse None = run it, a path = skip and reuse that output.
+    demo never reuses (a fresh run shows the code works end to end); full reuses what exists."""
     reuse = preset == "full"
     steps = []
     for model in MODELS:
@@ -62,9 +52,9 @@ def plan(preset, results_dir=RESULTS_DIR):
     return steps
 
 
-# ============================ running one step ============================
+# ---- running one step ----
 def run_step(kind, args, preset):
-    """Call the module that does the work. Returns the output path/folder for the log.
+    """Call the module that does the work; returns the output path or folder for the log.
     network.py and calibrate.run are imported here: torch is only needed from step 2 on."""
     if kind == "data":
         d = data_gen.generate(data_gen.CONFIG, preset, args[0])
@@ -75,7 +65,7 @@ def run_step(kind, args, preset):
         return run_dir
     if kind == "calibrate":
         import calibrate
-        workers = max(1, (os.cpu_count() or 1) - 2)                  # our choice: all cores but 2 (machine stays usable)
+        workers = max(1, (os.cpu_count() or 1) - 2)                  # all cores but 2, so the machine stays usable
         cfg = {**calibrate.CAL_CONFIG, "workers": workers}           # grid cases in parallel; DE is seeded per case,
         run_dir, _ = calibrate.run(cfg, args[0], preset)            # so the results do not depend on the worker count
         return run_dir
@@ -86,8 +76,8 @@ def run_step(kind, args, preset):
 
 
 def main(preset="demo", results_dir=RESULTS_DIR, runner=run_step):
-    """Run the plan in order, stop at the first error (a broken step would only make later steps fail too).
-    Returns 0 if everything ran or was reused, 1 otherwise."""
+    """Run the plan in order and stop at the first error (later steps would only fail too).
+    Returns 0 if everything ran or was reused, 1 on a failed step, 2 for an unknown preset."""
     if preset not in PRESETS:
         print(f"usage: python main.py [{'|'.join(PRESETS)}]")
         return 2

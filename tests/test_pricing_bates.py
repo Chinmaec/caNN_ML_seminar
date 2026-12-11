@@ -1,7 +1,6 @@
-"""test_pricing_bates.py - standalone checks for the Bates part of pricing.py (Stage 0 item 0.1).
-Run:   python test_pricing_bates.py
-The Heston functions are not tested here (your 19 pricing tests do that); we only check that
-Bates reduces to them (tests 1-2) and that the new jump pieces are right (tests 3-8).
+"""test_pricing_bates.py - checks for the Bates part of pricing.py: reduction to Heston for lambdaJ = 0,
+martingale condition, Merton limit, cumulants, no-arbitrage bounds, monotonicity and convexity, IV round trip.
+Run: python tests/test_pricing_bates.py
 """
 import os
 import sys
@@ -12,7 +11,7 @@ from scipy.stats import qmc
 from pricing import (bs_put_price, implied_vol_put, heston_cf, heston_put_cos, heston_iv, heston_cumulants,
                      bates_cf, bates_cumulants, bates_put_cos, bates_iv)
 
-# Bates sampling box = Table 11 (p.24) for the 8 model parameters; r, tau, m from Table 3 (p.18). Our choice, see Step 1.
+# same box as data_gen.py: Table 11 search spaces [p.24] for the model parameters, r, tau, m from Table 3 [p.18]
 BOX = {
     "r": (0.0, 0.05), "rho": (-0.9, 0.0), "kappa": (0.1, 3.0), "vbar": (0.01, 0.5), "gamma": (0.01, 0.8),
     "v0": (0.01, 0.5), "tau": (0.05, 3.0), "m": (0.6, 1.4), "lambdaJ": (0.0, 3.0), "muJ": (0.0, 0.4), "nuJ2": (0.0, 0.3),
@@ -21,7 +20,7 @@ N_FAST, L_FAST = 300, 20.0        # demo COS settings (as in data_gen.py), used 
 
 
 def sample_box(n, seed):
-    """n LHS points in BOX, returned as a list of dicts name -> float (keys match the pricing argument names)."""
+    """n LHS points in BOX as a list of dicts (keys match the pricing argument names)."""
     names = list(BOX)
     lo = np.array([BOX[k][0] for k in names])
     hi = np.array([BOX[k][1] for k in names])
@@ -29,7 +28,7 @@ def sample_box(n, seed):
     return [dict(zip(names, row)) for row in X]
 
 
-# a few hand-picked parameter sets, including corners of the box
+# hand-picked parameter sets, including corners of the box
 HAND = [
     dict(m=1.0, tau=1.0, r=0.03, rho=-0.3, kappa=1.0, gamma=0.7, vbar=0.1, v0=0.1),     # Table 11 "true" diffusion part
     dict(m=0.6, tau=3.0, r=0.05, rho=-0.9, kappa=0.1, gamma=0.8, vbar=0.5, v0=0.5),     # extreme corner
@@ -40,7 +39,7 @@ JUMPS = dict(lambdaJ=1.0, muJ=0.1, nuJ2=0.16)   # Table 11 "Bates" column [p.24]
 
 
 def test_cf_lambda0_equals_heston():
-    # lambdaJ = 0 must switch the jumps off whatever muJ, nuJ2 are; also at complex u (needed by COS and by test 3)
+    """lambdaJ = 0 switches the jumps off for any muJ, nuJ2, also at complex u (COS and the martingale test use it)."""
     u = np.concatenate([np.linspace(0.0, 80.0, 60), [-1j, 0.5 - 0.3j, 2.0 + 0.7j]])
     for p in HAND:
         q = {k: v for k, v in p.items() if k != "m"}
@@ -50,6 +49,7 @@ def test_cf_lambda0_equals_heston():
 
 
 def test_put_and_iv_lambda0_equals_heston():
+    """With lambdaJ = 0 the Bates put and implied vol equal the Heston ones."""
     for p in HAND + sample_box(30, seed=11):
         base = {k: p[k] for k in ("m", "tau", "r", "rho", "kappa", "gamma", "vbar", "v0")}
         ph = heston_put_cos(**base, N=N_FAST, L=L_FAST)
@@ -60,23 +60,23 @@ def test_put_and_iv_lambda0_equals_heston():
 
 
 def test_martingale_and_test_has_power():
-    # E[S_T] = S0 e^{r tau}  <=>  phi(-i) = e^{r tau}. This is the only test that fails for a wrong compensator.
+    """E[S_T] = S0 e^{r tau}, i.e. phi(-i) = e^{r tau}. Only this test catches a wrong jump compensator."""
     for p in sample_box(200, seed=12):
         phi = bates_cf(-1j, p["r"], p["tau"], p["rho"], p["kappa"], p["gamma"], p["vbar"], p["v0"],
                        p["lambdaJ"], p["muJ"], p["nuJ2"])
         assert abs(phi - np.exp(p["r"] * p["tau"])) < 1e-10
-    # power: with the Eq. (4) reading omega' = e^{muJ} - 1 the same quantity would be off by exp(lambda tau (e^{mu+nu/2} - e^{mu}))
+    # with the Eq. (4) reading omega' = e^{muJ} - 1 the same quantity would be off by exp(lambda tau (e^{mu+nu/2} - e^{mu}))
     lam, tau, mu, nu = 1.0, 1.0, 0.1, 0.16
     wrong = np.exp(lam * tau * (np.exp(mu + nu / 2) - np.exp(mu)))
     assert abs(wrong - 1.0) > 5e-2                     # about 9.6 % here, so the 1e-10 check above would catch it
 
 
 def merton_put(m, tau, r, v, lam, mu, nu2, nmax=80):
-    """Merton (1976) jump-diffusion put, K=1, constant variance v. Conditional on n jumps the log price is normal:
-    forward m e^{(r - lam omega) tau + n (mu + nu2/2)}, total variance v tau + n nu2; n ~ Poisson(lam tau)."""
+    """Merton (1976) jump-diffusion put, K = 1, constant variance v: Poisson-weighted sum of Black-Scholes puts."""
     omega = np.exp(mu + 0.5 * nu2) - 1.0
     price = 0.0
     for n in range(nmax):
+        # given n jumps the log price is normal: variance v tau + n nu2, n ~ Poisson(lam tau)
         weight = np.exp(-lam * tau) * (lam * tau) ** n / factorial(n)
         s_eff = m * np.exp(-lam * omega * tau + n * (mu + 0.5 * nu2))     # BS spot that gives the right forward at rate r
         price += weight * bs_put_price(s_eff, 1.0, r, tau, np.sqrt(v + n * nu2 / tau))
@@ -84,7 +84,7 @@ def merton_put(m, tau, r, v, lam, mu, nu2, nmax=80):
 
 
 def test_vs_merton_closed_form():
-    # gamma -> 0 and rho = 0 freeze the variance at v0 = vbar = v, so Bates -> Merton. Residual is O(gamma^2) (about 6e-9 at 1e-3).
+    """gamma -> 0 and rho = 0 freeze the variance at v0 = vbar = v, so Bates -> Merton (residual O(gamma^2), ~6e-9)."""
     v = 0.09
     cases = [(1.0, 1.0, 0.03, 1.0, 0.1, 0.16), (0.8, 0.5, 0.05, 2.0, 0.2, 0.05), (1.3, 2.0, 0.0, 3.0, 0.4, 0.3),
              (1.0, 0.25, 0.02, 0.5, 0.0, 0.01)]
@@ -94,7 +94,7 @@ def test_vs_merton_closed_form():
 
 
 def test_cumulants_closed_form_vs_derivatives():
-    # c1, c2 are the first two derivatives of ln phi at 0; compare the closed forms with central differences of ln phi_B
+    """Closed-form c1, c2 equal central differences of ln phi_B at u = 0."""
     h = 1e-4
     for p in HAND + sample_box(20, seed=13):
         a = {k: p[k] for k in ("tau", "r", "rho", "kappa", "gamma", "vbar", "v0")}
@@ -111,7 +111,7 @@ def test_cumulants_closed_form_vs_derivatives():
 
 
 def test_no_arbitrage_bounds():
-    # max(e^{-r tau} - m, 0) < put < e^{-r tau}   (K = 1),  for 300 random points of the whole Bates box
+    """max(e^{-r tau} - m, 0) < put < e^{-r tau} (K = 1) at 300 random points of the Bates box."""
     for p in sample_box(300, seed=14):
         price = bates_put_cos(**p, N=N_FAST, L=L_FAST)
         lower = max(np.exp(-p["r"] * p["tau"]) - p["m"], 0.0)
@@ -120,7 +120,7 @@ def test_no_arbitrage_bounds():
 
 
 def test_put_decreasing_and_convex_in_m():
-    # for fixed other parameters the put is decreasing in S0 with slope in (-1, 0) and convex (Breeden-Litzenberger)
+    """The put is decreasing in m with slope in (-1, 0) and convex in m."""
     m_grid = np.linspace(0.6, 1.4, 81)
     for p in [dict(HAND[0], **JUMPS), dict(HAND[1], **JUMPS), dict(HAND[3], lambdaJ=3.0, muJ=0.4, nuJ2=0.3)]:
         base = {k: v for k, v in p.items() if k != "m"}
@@ -131,7 +131,7 @@ def test_put_decreasing_and_convex_in_m():
 
 
 def test_iv_round_trip():
-    # BS(IV(price)) must return the COS price, and no sample may fail inversion
+    """BS(IV(price)) returns the COS price, and no sample fails the inversion."""
     for p in sample_box(200, seed=15):
         price = bates_put_cos(**p, N=N_FAST, L=L_FAST)
         iv = implied_vol_put(price, p["m"], 1.0, p["r"], p["tau"])
@@ -141,6 +141,7 @@ def test_iv_round_trip():
     assert abs(bates_iv(**p) - implied_vol_put(bates_put_cos(**p), p["m"], 1.0, p["r"], p["tau"])) < 1e-14
 
 
+# ---- runner ----
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

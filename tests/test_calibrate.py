@@ -1,7 +1,8 @@
-"""test_calibrate.py - standalone checks for calibrate.py.   Run: python test_calibrate.py
-
-Every run writes  results/tests/test_calibrate_<YYYY-MM-DD_HH-MM-SS>.txt  with date, time, library versions and
-PASS / FAIL (+ error) for every test. Tests 1-12 need only NumPy/SciPy; the last two need PyTorch + network.py.
+"""test_calibrate.py - checks for calibrate.py: the 35-quote market grid and Table 6 test cases [p.19],
+the objective Eq. (19), differential evolution [p.20], the Hessian, and all experiments end to end.
+Tests 1-12 need only NumPy/SciPy; the last two need PyTorch and network.py.
+Writes results/tests/test_calibrate_<YYYY-MM-DD_HH-MM-SS>.txt with PASS / FAIL for every test.
+Run: python tests/test_calibrate.py
 """
 import os
 import sys
@@ -19,55 +20,60 @@ from calibrate import (CAL_CONFIG, market_grid, market_quotes, quote_weights, he
 from pricing import heston_iv
 
 HESTON_NAMES = ["r", "rho", "kappa", "vbar", "gamma", "v0", "tau", "m"]      # network input order [p.18]
-BATES_NAMES = HESTON_NAMES + ["lambdaJ", "muJ", "nuJ2"]                     # our order (network.py)
+BATES_NAMES = HESTON_NAMES + ["lambdaJ", "muJ", "nuJ2"]                     # same order as network.py
 
 
 def toy_predict(X):
-    """A smooth KNOWN function of the 8 Heston inputs (not a pricer): every free parameter changes the smile
-    differently, so the true parameters are the unique minimum of J. Used to test DE without a network."""
+    """Smooth known stand-in for the network (not a pricer): each free parameter moves the smile differently,
+    so the true parameters are the unique minimum of J. Lets DE be tested without a network."""
     r, rho, kappa, vbar, gamma, v0, tau, m = X.T
     x = m - 1.0
     return 0.1 + 0.4 * vbar + 0.3 * rho * x + 5.0 * gamma * x**2 + 0.2 * v0 / (1 + tau) + 0.05 * kappa * tau
 
 
 def _fast_cfg():
+    """CAL_CONFIG copy with the faster demo COS settings N = 300, L = 20 (test only)."""
     cfg = copy.deepcopy(CAL_CONFIG)
-    cfg["market"]["N_cos"], cfg["market"]["L_cos"] = 300, 20.0   # test only: faster COS (data_gen demo setting)
+    cfg["market"]["N_cos"], cfg["market"]["L_cos"] = 300, 20.0
     return cfg
 
 
-# ---------------------------------------------------------------- market grid and test design
+# ---- market grid and test design ----
 def test_market_grid_35_points():
+    """7 moneyness x 5 maturities = 35 market quotes [p.13, p.19, Figs. 8-9]."""
     tau, m = market_grid()
-    assert tau.shape == m.shape == (35,)                               # 7 x 5 = 35 quotes [p.13, p.19]
-    assert sorted(set(np.round(m, 10))) == [0.85, 0.9, 0.95, 1.0, 1.05, 1.1, 1.15]   # Figs. 8-9
+    assert tau.shape == m.shape == (35,)
+    assert sorted(set(np.round(m, 10))) == [0.85, 0.9, 0.95, 1.0, 1.05, 1.1, 1.15]
     assert sorted(set(tau)) == [0.5, 0.8, 1.0, 1.5, 2.0]
     assert np.all(tau.reshape(5, 7) == tau.reshape(5, 7)[:, :1])      # one maturity per row (smile layout)
 
 
 def test_heston_test_cases_table6():
+    """5^5 = 3125 test cases, 5 equal steps per parameter, strictly inside the search space [p.19, Table 6]."""
     cases = heston_test_cases()
-    assert len(cases) == 3125                                         # 5^5 [p.19]
+    assert len(cases) == 3125
     g = CAL_CONFIG["heston_grid"]
     for p in ("rho", "vbar", "gamma", "v0", "kappa"):
         vals = sorted(set(round(c[p], 12) for c in cases))
-        assert np.allclose(vals, np.linspace(*g[p], 5))               # 5 equally spaced points [Table 6]
+        assert np.allclose(vals, np.linspace(*g[p], 5))
         lo, hi = C.TABLE6_SEARCH[p]
-        assert all(lo < c[p] < hi for c in cases)                     # truth strictly inside the search space
+        assert all(lo < c[p] < hi for c in cases)
     assert all(c["r"] == 0.03 for c in cases)
 
 
 def test_select_cases():
+    """The case subset is reproducible, distinct and in grid order; None selects all cases."""
     cases = list(range(3125))
     a, b = select_cases(cases, 100, 7), select_cases(cases, 100, 7)
-    assert a == b and len(set(a)) == 100 and a == sorted(a)            # reproducible, distinct, in grid order
-    assert select_cases(cases, None, 7) == list(range(3125))           # full preset = everything
+    assert a == b and len(set(a)) == 100 and a == sorted(a)
+    assert select_cases(cases, None, 7) == list(range(3125))           # full preset = all cases
 
 
-# ---------------------------------------------------------------- objective Eq. (19)
+# ---- objective Eq. (19) ----
 def test_build_inputs_columns_by_name():
+    """Free and fixed parameters land in the right network input columns [p.18]."""
     tau, m = market_grid()
-    pop = np.array([[-0.5, 0.25, 0.4], [-0.3, 0.15, 0.6]])            # 2 candidates of (rho, vbar, gamma)
+    pop = np.array([[-0.5, 0.25, 0.4], [-0.3, 0.15, 0.6]])
     X = build_inputs(pop, ["rho", "vbar", "gamma"], {"r": 0.03, "kappa": 0.75, "v0": 0.2}, tau, m, HESTON_NAMES)
     assert X.shape == (70, 8)
     X = X.reshape(2, 35, 8)
@@ -77,13 +83,15 @@ def test_build_inputs_columns_by_name():
 
 
 def test_quote_weights_atm():
+    """ATM quotes get weight omega_ATM = 5000, all others 1 [Fig. 8(c)]."""
     tau, m = market_grid()
-    w = quote_weights(m, 5000.0)                                       # Fig. 8(c): omega_ATM = 5000
+    w = quote_weights(m, 5000.0)
     assert (w == 5000.0).sum() == 5 and np.all(m[w == 5000.0] == 1.0)  # one ATM quote per maturity
     assert np.all(quote_weights(m, 1.0) == 1.0)
 
 
 def test_objective_zero_at_truth_and_penalty_is_l1():
+    """J = 0 at the truth, the penalty is lam times the L1 norm, and J sums 35 squared IV errors [Eq. (19)]."""
     tau, m = market_grid()
     free, fixed = ["rho", "vbar", "gamma"], {"r": 0.03, "kappa": 0.75, "v0": 0.2}
     truth = np.array([[-0.5, 0.25, 0.4]])
@@ -92,14 +100,15 @@ def test_objective_zero_at_truth_and_penalty_is_l1():
     J, mis, pen = objective_parts(truth, toy_predict, sigma_star, w, 0.0, free, fixed, tau, m, HESTON_NAMES)
     assert J[0] == 0.0 and mis[0] == 0.0
     J, mis, pen = objective_parts(truth, toy_predict, sigma_star, w, 1e-6, free, fixed, tau, m, HESTON_NAMES)
-    assert np.isclose(pen[0], 1e-6 * (0.5 + 0.25 + 0.4)) and np.isclose(J[0], pen[0])   # L1 norm (our choice)
+    assert np.isclose(pen[0], 1e-6 * (0.5 + 0.25 + 0.4)) and np.isclose(J[0], pen[0])   # L1 norm, see calibrate.py
     off = truth + np.array([[0.0, 0.01, 0.0]])                         # vbar + 0.01 -> every IV + 0.004
     J, _, _ = objective_parts(off, toy_predict, sigma_star, w, 0.0, free, fixed, tau, m, HESTON_NAMES)
-    assert np.isclose(J[0], 35 * 0.004**2)                             # sum of 35 squared errors
+    assert np.isclose(J[0], 35 * 0.004**2)
 
 
-# ---------------------------------------------------------------- DE (SciPy) behaviour
+# ---- differential evolution (SciPy) ----
 def _toy_calibration(free, truth, popsize, seed, maxiter=1000):
+    """Calibrate toy_predict to quotes made from `truth`; parameters not in `free` stay at fixed values."""
     tau, m = market_grid()
     fixed = {"r": 0.03, "kappa": 0.75, "v0": 0.2}
     for p in free:
@@ -111,50 +120,56 @@ def _toy_calibration(free, truth, popsize, seed, maxiter=1000):
 
 
 def test_de_recovers_known_parameters_toy():
+    """DE recovers the known parameters to 1e-2 and stops by tol, not by maxiter."""
     res = _toy_calibration(["rho", "vbar", "gamma"], [-0.5, 0.25, 0.4], 15, seed=0)
-    assert res["converged"]                                            # stopped by tol, not by maxiter
+    assert res["converged"]
     for p, v in zip(["rho", "vbar", "gamma"], [-0.5, 0.25, 0.4]):
         assert abs(res["theta"][p] - v) < 1e-2, (p, res["theta"][p])
 
 
 def test_population_size_and_function_evaluation_count():
+    """Population = popsize x number of free parameters, and the evaluation counts [p.20, Table 1]."""
     r3 = _toy_calibration(["rho", "vbar", "gamma"], [-0.5, 0.25, 0.4], 15, seed=1)
-    assert r3["first_S"] == 45                                         # 15 x 3 [p.20]: SciPy popsize is a multiplier
+    assert r3["first_S"] == 45                                         # 15 x 3: SciPy popsize is a multiplier
     assert r3["nfev"] == 45 * (r3["nit"] + 1)                          # initial population + one per generation
-    assert r3["network_calls"] == r3["nit"] + 1                        # vectorized SciPy counts CALLS, not candidates
-    assert r3["fe_quotes"] == 35 * r3["nfev"]                          # paper FE (our reading of p.20)
+    assert r3["network_calls"] == r3["nit"] + 1                        # vectorized SciPy counts calls, not candidates
+    assert r3["fe_quotes"] == 35 * r3["nfev"]                          # FE per quote, our reading of p.20
     r5 = _toy_calibration(["rho", "kappa", "vbar", "gamma", "v0"], [-0.5, 0.75, 0.25, 0.4, 0.2], 10, seed=1, maxiter=3)
     assert r5["first_S"] == 50                                         # 10 x 5 [p.20, Table 1]
 
 
 def test_same_seed_same_result():
+    """Same seed gives the same result, another seed a different one (5 seeds per case [p.19-20])."""
     a = _toy_calibration(["rho", "vbar", "gamma"], [-0.5, 0.25, 0.4], 15, seed=3, maxiter=20)
     b = _toy_calibration(["rho", "vbar", "gamma"], [-0.5, 0.25, 0.4], 15, seed=3, maxiter=20)
     c = _toy_calibration(["rho", "vbar", "gamma"], [-0.5, 0.25, 0.4], 15, seed=4, maxiter=20)
-    assert a["theta"] == b["theta"] and a["nfev"] == b["nfev"]          # reproducible
-    assert a["theta"] != c["theta"]                                    # the seed matters (5 seeds, p.19-20)
+    assert a["theta"] == b["theta"] and a["nfev"] == b["nfev"]
+    assert a["theta"] != c["theta"]
 
 
-# ---------------------------------------------------------------- market quotes and config
+# ---- market quotes and config ----
 def test_market_quotes_match_pricing():
+    """Market quotes equal heston_iv and lie near the IV range of Table 5."""
     cfg = _fast_cfg()
     tau, m = market_grid(cfg)
     p = {"r": 0.03, "rho": -0.5, "kappa": 0.75, "vbar": 0.25, "gamma": 0.4, "v0": 0.25}   # Table 6 centre
     q = market_quotes(p, tau, m, "heston", 300, 20.0)
     assert q.shape == (35,) and np.all(np.isfinite(q))
     assert np.isclose(q[3], heston_iv(m=m[3], tau=tau[3], N=300, L=20.0, **p))
-    assert np.all((0.2 < q) & (q < 0.6))                               # near Table 5's (0.2, 0.5) region
+    assert np.all((0.2 < q) & (q < 0.6))
 
 
 def test_bates_quotes_lambda0_equal_heston():
+    """With lambdaJ = 0 the Bates market quotes equal the Heston ones."""
     tau, m = market_grid()
     p = {"r": 0.03, "rho": -0.3, "kappa": 1.0, "vbar": 0.1, "gamma": 0.7, "v0": 0.1}
     qh = market_quotes(p, tau, m, "heston", 300, 20.0)
     qb = market_quotes({**p, "lambdaJ": 0.0, "muJ": 0.1, "nuJ2": 0.01}, tau, m, "bates", 300, 20.0)
-    assert np.allclose(qh, qb, atol=1e-10)                             # no jumps -> Bates = Heston
+    assert np.allclose(qh, qb, atol=1e-10)
 
 
 def test_config_matches_paper():
+    """CAL_CONFIG matches the paper: population sizes and lambda [p.20], ATM weights [Fig. 8], Tables 10-11 values."""
     E = CAL_CONFIG["experiments"]
     assert E["heston3"]["popsize"] * len(E["heston3"]["free"]) == 45 and E["heston3"]["lam"] == 0.0
     assert E["heston5"]["popsize"] * len(E["heston5"]["free"]) == 50 and E["heston5"]["lam"] == 1e-6
@@ -166,39 +181,9 @@ def test_config_matches_paper():
     assert (de["strategy"], de["mutation"], de["recombination"], de["tol"]) == ("best1bin", (0.5, 1.0), 0.7, 0.01)
 
 
-# ---------------------------------------------------------------- PyTorch parts (need network.py)
-# def test_hessian_autograd_matches_finite_differences():
-#     import torch
-#     import network as N
-#     N.set_seeds(0)
-#     net = N.freeze(N.build_network("heston"))                          # untrained is fine: we test the derivative
-#     tau, m = market_grid()
-#     free, fixed = ["rho", "kappa", "gamma", "vbar", "v0"], {"r": 0.03}
-#     theta = {"rho": -0.5, "kappa": 0.75, "gamma": 0.4, "vbar": 0.25, "v0": 0.25}
-#     sigma_star = np.full(35, 0.3)
-#     H, _ = C.hessian_mse(net, theta, free, fixed, tau, m, HESTON_NAMES, sigma_star)
-#     assert H.shape == (5, 5) and np.allclose(H, H.T, atol=1e-12)        # a Hessian is symmetric
-#     net64 = copy.deepcopy(net).double()
-
-#     def mse(v):                                                         # same objective, plain forward passes
-#         X = build_inputs(np.array([v]), free, fixed, tau, m, HESTON_NAMES)
-#         with torch.no_grad():
-#             return float(torch.mean((net64(torch.tensor(X)) - torch.tensor(sigma_star)) ** 2))
-
-#     v0, h = np.array([theta[p] for p in free]), 1e-4
-#     Hfd = np.zeros((5, 5))
-#     for i in range(5):
-#         for j in range(5):
-#             ei, ej = np.eye(5)[i] * h, np.eye(5)[j] * h
-#             Hfd[i, j] = (mse(v0 + ei + ej) - mse(v0 + ei - ej) - mse(v0 - ei + ej) + mse(v0 - ei - ej)) / (4 * h * h)
-#     assert np.allclose(H, Hfd, atol=1e-4 * np.abs(H).max()), (H, Hfd)
-
+# ---- PyTorch parts (need network.py) ----
 def test_hessian_autograd_matches_finite_differences():
-    """hessian_mse (autograd) checked in two ways.
-    (a) Real ReLU network: ReLU has kinks, its second derivative is 0 almost everywhere, so the Hessian of the MSE
-        is only the Gauss-Newton part (2/N) J^T J: symmetric and positive semi-definite.
-    (b) Finite differences are only valid on a smooth function (a step across a ReLU kink measures a jump in the
-        gradient, not a curvature). Test only: the ReLUs of a copy are replaced by tanh, then autograd vs FD."""
+    """hessian_mse (autograd): symmetric PSD on the real ReLU network, equal to finite differences on a smooth copy."""
     import torch
     import torch.nn as nn
     import network as N
@@ -209,12 +194,13 @@ def test_hessian_autograd_matches_finite_differences():
     theta = {"rho": -0.5, "kappa": 0.75, "gamma": 0.4, "vbar": 0.25, "v0": 0.25}
     sigma_star = np.full(35, 0.3)
 
-    # (a) real ReLU network: symmetric and positive semi-definite
+    # (a) ReLU has zero second derivative almost everywhere, so H is only the Gauss-Newton part (2/N) J^T J
     H, _ = C.hessian_mse(net, theta, free, fixed, tau, m, HESTON_NAMES, sigma_star)
-    assert H.shape == (5, 5) and np.allclose(H, H.T, atol=1e-12)        # a Hessian is symmetric
+    assert H.shape == (5, 5) and np.allclose(H, H.T, atol=1e-12)
     assert np.linalg.eigvalsh(H).min() > -1e-10 * np.abs(H).max()      # PSD up to round-off
 
-    # (b) smooth copy (tanh instead of ReLU): autograd Hessian == finite-difference Hessian
+    # (b) finite differences need a smooth function (a step across a ReLU kink measures a jump in the gradient),
+    #     so a copy gets tanh instead of ReLU and autograd is compared with FD on that copy
     smooth = copy.deepcopy(net)
     for i, layer in enumerate(smooth.mlp):
         if isinstance(layer, nn.ReLU):
@@ -234,8 +220,9 @@ def test_hessian_autograd_matches_finite_differences():
             ei, ej = np.eye(5)[i] * h, np.eye(5)[j] * h
             Hfd[i, j] = (mse(v0 + ei + ej) - mse(v0 + ei - ej) - mse(v0 - ei + ej) + mse(v0 - ei - ej)) / (4 * h * h)
     assert np.allclose(H, Hfd, atol=1e-4 * np.abs(H).max()), (H, Hfd)
-    
+
 def test_end_to_end_all_experiments_tiny():
+    """Tiny data, 3-epoch networks, then every experiment: dated folder and all output files written."""
     import network as N
     from data_gen import CONFIG as DCFG, generate
     with tempfile.TemporaryDirectory() as tmp:
@@ -259,7 +246,7 @@ def test_end_to_end_all_experiments_tiny():
                     "bates": ["cases.csv", "quotes.csv", "smiles_table11.png"]}
         for exp, files in expected.items():
             run_dir, _ = C.run(cfg, exp, "tiny", log=lambda s: None)
-            assert os.path.basename(run_dir).startswith(f"calibration_{exp}_20")   # dated folder
+            assert os.path.basename(run_dir).startswith(f"calibration_{exp}_20")
             for f in ["report.txt"] + files:
                 assert os.path.getsize(os.path.join(run_dir, f)) > 0, (exp, f)
         n_rows = len(open(os.path.join(cfg["results_dir"], [d for d in os.listdir(cfg["results_dir"])
@@ -268,7 +255,7 @@ def test_end_to_end_all_experiments_tiny():
         assert n_rows == 1 + 2                                          # header + 2 cases x 1 seed
 
 
-# ---------------------------------------------------------------- runner with dated log
+# ---- runner with dated log ----
 if __name__ == "__main__":
     stamp, iso = C.now_stamp()
     try:

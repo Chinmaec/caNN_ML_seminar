@@ -1,7 +1,7 @@
-"""test_experiments.py - standalone checks for experiments.py.   Run: python test_experiments.py
-
-Every run writes  results/tests/test_experiments_<YYYY-MM-DD_HH-MM-SS>.txt  with date, time, library versions and
-PASS / FAIL (+ error) for every test. No test needs PyTorch: the network is replaced by known functions.
+"""test_experiments.py - checks for experiments.py: the independent price check behind Fig. 3, the objective
+landscapes over the Table 6 search spaces, and the summary table. No PyTorch: the network is replaced by known
+functions. Writes results/tests/test_experiments_<YYYY-MM-DD_HH-MM-SS>.txt with PASS / FAIL for every test.
+Run: python tests/test_experiments.py
 """
 import os
 import sys
@@ -21,14 +21,16 @@ HESTON_NAMES = ["r", "rho", "kappa", "vbar", "gamma", "v0", "tau", "m"]      # n
 
 
 def _small_cfg(n=5):
+    """EXP_CONFIG copy with an n x n landscape grid and 5 strikes for Fig. 3 (test only)."""
     cfg = copy.deepcopy(EXP_CONFIG)
-    cfg["landscapes"]["grid_points"] = n                                     # test only: small grid
+    cfg["landscapes"]["grid_points"] = n
     cfg["fig3"]["K"] = (40.0, 200.0, 5)
     return cfg
 
 
-# ---------------------------------------------------------------- the independent price check
+# ---- independent price check ----
 def test_formula_equals_cos():
+    """COS price equals the independent Heston formula to 1e-8 for three parameter sets and five moneyness values."""
     cases = [dict(tau=2.0, r=0.05, rho=-0.75, kappa=0.1, gamma=0.1, vbar=0.1, v0=0.05),    # p.14 reference
              dict(tau=0.5, r=0.03, rho=-0.5, kappa=0.75, gamma=0.4, vbar=0.25, v0=0.25),   # Table 6 centre
              dict(tau=2.0, r=0.03, rho=-0.3, kappa=1.0, gamma=0.7, vbar=0.1, v0=0.1)]      # Table 10 diffusion
@@ -38,43 +40,45 @@ def test_formula_equals_cos():
 
 
 def test_formula_black_scholes_limit():
-    """gamma -> 0, rho = 0, v0 = vbar = s^2: variance stays constant, Heston = Black-Scholes with vol s.
-    (With rho != 0 the price still moves by order rho*gamma, so rho = 0 is needed for a tight check.)"""
+    """gamma -> 0, rho = 0, v0 = vbar = s^2: the variance stays constant, so Heston = Black-Scholes with vol s."""
     s = 0.2
     for m in (0.8, 1.0, 1.2):
+        # rho = 0 is needed for a tight check: with rho != 0 the price still moves by order rho * gamma
         h = heston_put_formula(m, tau=1.0, r=0.03, rho=0.0, kappa=1.0, gamma=1e-3, vbar=s**2, v0=s**2)
         assert abs(h - bs_put_price(m, 1.0, 0.03, 1.0, s)) < 1e-7, m
 
 
 def test_check_catches_low_N():
-    """The check must flag a COS price that is not converged: gamma = 0.9 line with the paper default N = 1500."""
+    """The check flags a non-converged COS price: gamma = 0.9 line of Fig. 3 at the default N = 1500."""
     p = dict(tau=2.0, r=0.05, rho=-0.75, kappa=0.1, gamma=0.9, vbar=0.1, v0=0.05)
     assert abs(heston_put_cos(100 / 120, N=1500, **p) - heston_put_formula(100 / 120, **p)) > 1e-7
     assert abs(heston_put_cos(100 / 120, N=4000, **p) - heston_put_formula(100 / 120, **p)) < 1e-9
 
 
 def test_fig3_data_and_check():
+    """Fig. 3 data: every line and strike priced, price check passes, gamma = 0.9 smile as in [Fig. 3]."""
     cfg = _small_cfg()
     rows = fig3_data(cfg)
     n_lines = len(cfg["fig3"]["gammas"]) + len(cfg["fig3"]["rhos"])
-    assert len(rows) == n_lines * 5                                          # every line, every strike
+    assert len(rows) == n_lines * 5
     assert all(np.isfinite(r["iv_cos"]) for r in rows)
     chk = fig3_check(rows, cfg["fig3"]["tol_price"])
     assert chk["pass"] and chk["max_price_diff"] < 1e-7
     gamma_rows = [r for r in rows if r["panel"] == "gamma" and r["value"] == 0.9]
     k120 = next(r for r in gamma_rows if r["K"] == 120.0)                    # K grid 40, 80, 120, 160, 200
-    assert abs(100 * k120["iv_cos"] - 9.7) < 0.2                             # paper Fig. 3 left: minimum ~10% at 120
+    assert abs(100 * k120["iv_cos"] - 9.7) < 0.2                             # Fig. 3 left: minimum about 10% at K = 120
 
 
-# ---------------------------------------------------------------- landscapes
+# ---- landscapes ----
 def test_landscape_axes_are_table6():
+    """Landscape axes are 41-point grids over the Table 6 search spaces, here kappa and v0 [Table 6]."""
     xs, ys = landscape_axes(EXP_CONFIG["landscapes"]["plots"][0])
     assert len(xs) == len(ys) == 41
-    assert (xs[0], xs[-1]) == (0.1, 2.0) and (ys[0], ys[-1]) == (0.05, 0.45)  # Table 6 search spaces (kappa, v0)
+    assert (xs[0], xs[-1]) == (0.1, 2.0) and (ys[0], ys[-1]) == (0.05, 0.45)
 
 
 def test_landscape_truth_is_minimum():
-    """Grid that contains the truth: MSE there is ~0 and it is the grid minimum."""
+    """On a grid that contains the truth, the MSE there is about 0 and is the grid minimum."""
     cfg = _small_cfg(5)
     plot = {"name": "t", "x": "kappa", "y": "v0", "true": {"kappa": 1.0, "v0": 0.25}}
     cfg["landscapes"]["bounds"] = {**cfg["landscapes"]["bounds"], "kappa": (0.5, 1.5), "v0": (0.15, 0.35)}
@@ -99,13 +103,15 @@ def test_landscape_network_path_matches_cos():
 
 
 def test_landscape_setup_uses_table6_centre_and_r():
+    """landscape_setup returns the configured true parameters with r = 0.03 and 35 finite market quotes."""
     true, sigma_star, tau, m = landscape_setup(EXP_CONFIG["landscapes"]["plots"][1])
     assert true == {"r": 0.03, "rho": -0.5, "vbar": 0.2, "gamma": 0.4, "v0": 0.25, "kappa": 1.0}
     assert sigma_star.shape == (35,) and np.all(np.isfinite(sigma_star))
 
 
-# ---------------------------------------------------------------- summary
+# ---- summary ----
 def test_summary_reads_runs():
+    """build_summary picks the run of the right preset and the LATEST network, and fills the paper tables."""
     with tempfile.TemporaryDirectory() as tmp:
         net_dir = os.path.join(tmp, "network_heston_demo_2026-01-01_00-00-00")
         os.makedirs(net_dir)
@@ -139,7 +145,7 @@ def test_summary_reads_runs():
         csv_p, md_p = write_summary(rows, tmp, "demo")
         assert "| mean abs. deviation rho | 0.5 | 0.0244 |" in open(md_p).read()
 
-# ---------------------------------------------------------------- runner with dated log
+# ---- runner with dated log ----
 if __name__ == "__main__":
     import platform
     stamp, iso = E.now_stamp()

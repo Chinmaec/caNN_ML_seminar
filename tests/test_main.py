@@ -1,7 +1,7 @@
-"""test_main.py - checks of the run/reuse logic of main.py.   Run: python test_main.py
-
-The real steps (data, training, calibration) are replaced by a recording stand-in, so this takes seconds and needs
-no PyTorch. Writes results/tests/test_main_<YYYY-MM-DD_HH-MM-SS>.txt with PASS / FAIL for every test.
+"""test_main.py - checks of the step order and the run/reuse logic of main.py.
+The real steps (data, training, calibration) are replaced by a recording stand-in, so this takes seconds and
+needs no PyTorch. Writes results/tests/test_main_<YYYY-MM-DD_HH-MM-SS>.txt with PASS / FAIL for every test.
+Run: python tests/test_main.py
 """
 import os
 import sys
@@ -42,6 +42,7 @@ def _in_tmp(fn):
 
 
 def test_order_is_paper_order():
+    """Steps follow the paper's order: data, networks, the calibration experiments, then the summary."""
     def t(tmp):
         names = [s[0] for s in M.plan("demo", os.path.join(tmp, "results"))]
         assert names == ["data heston", "data bates", "network heston", "network bates", "calibrate heston3",
@@ -51,6 +52,7 @@ def test_order_is_paper_order():
 
 
 def test_demo_never_reuses():
+    """The demo preset always reruns every step, even when old outputs exist."""
     def t(tmp):
         _fake_outputs(tmp, "demo")
         assert all(reuse is None for *_, reuse in M.plan("demo", os.path.join(tmp, "results")))
@@ -58,28 +60,31 @@ def test_demo_never_reuses():
 
 
 def test_full_reuses_what_exists_only():
+    """The full preset reuses finished outputs only, and the summary is always rebuilt."""
     def t(tmp):
         res = os.path.join(tmp, "results")
         assert all(reuse is None for *_, reuse in M.plan("full", res))           # nothing there -> run all
         _fake_outputs(tmp, "full")
         reuse = {name: r for name, _, _, r in M.plan("full", res)}
-        assert all(reuse[n] for n in reuse if n != "experiments")               # everything long is reused
-        assert reuse["experiments"] is None                                     # summary is always rebuilt
+        assert all(reuse[n] for n in reuse if n != "experiments")
+        assert reuse["experiments"] is None
         assert all(r is None for *_, r in M.plan("demo", res))                  # full outputs never feed demo
     _in_tmp(t)
 
 
 def test_unfinished_training_is_not_reused():
+    """A network run without model.pt (interrupted training) is not reused."""
     def t(tmp):
         _fake_outputs(tmp, "full")
         run_dir = open(os.path.join(tmp, "results", "network_heston_full_LATEST.txt")).read().strip()
-        os.remove(os.path.join(run_dir, "model.pt"))                            # training interrupted
+        os.remove(os.path.join(run_dir, "model.pt"))
         reuse = {name: r for name, _, _, r in M.plan("full", os.path.join(tmp, "results"))}
         assert reuse["network heston"] is None and reuse["network bates"]
     _in_tmp(t)
 
 
 def test_main_runs_steps_in_order_and_logs():
+    """main() calls the 10 steps in order and writes one main_demo_ log that ends with FINISHED."""
     def t(tmp):
         calls = []
         res = os.path.join(tmp, "results")
@@ -92,6 +97,7 @@ def test_main_runs_steps_in_order_and_logs():
 
 
 def test_main_stops_at_first_failure():
+    """main() stops at the first failing step and returns 1."""
     def t(tmp):
         calls = []
 
@@ -101,14 +107,16 @@ def test_main_stops_at_first_failure():
                 raise RuntimeError("boom")
             return "ok"
         assert M.main("demo", os.path.join(tmp, "results"), runner=runner) == 1
-        assert calls == ["data", "data", "network"]                             # nothing after the failure
+        assert calls == ["data", "data", "network"]
     _in_tmp(t)
 
 
 def test_bad_preset():
+    """An unknown preset returns exit code 2."""
     assert M.main("paper", runner=lambda *a: None) == 2
 
 
+# ---- runner with dated log ----
 if __name__ == "__main__":
     import experiments as E
     stamp, iso = M.now_stamp()

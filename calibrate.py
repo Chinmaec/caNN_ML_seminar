@@ -1,29 +1,8 @@
-"""calibrate.py - Block D: the backward pass of the CaNN (calibration with the frozen network).
-
-What this file does (paper p.2, p.9-10, Fig. 2(b), Fig. 7, Sect. 3.3, 3.4.2-3.4.3, 4.3, 4.4):
-    The trained network from network.py is FROZEN. The unknowns are now the model parameters Theta that enter
-    the network as inputs. Differential Evolution (DE) searches Theta inside a box so that the network implied
-    vols match 35 "market" implied vols as well as possible, objective Eq. (19) p.19:
-        J(Theta) = sum_i w_i (sigma_ANN(tau_i, m_i; Theta) - sigma*(tau_i, m_i))^2 + lambda_bar * ||Theta||
-    The market vols are synthetic: COS + Brent (pricing.py) at known true parameters Theta* [p.18-19, Fig. 7],
-    so every calibration can be checked against the truth.
-    DE = scipy.optimize.differential_evolution with the Table 1 settings, vectorized=True: the whole population
-    goes through the network in ONE call per generation [Sect. 3.4.3].
-
-Experiments (paper order, Chinmae's decision):
-    heston3          Table 7  : 3 free (rho, vbar, gamma), kappa and v0 fixed at the true values, grid of Table 6
-    heston5          Table 8  : 5 free, grid of Table 6
-    hessian          Table 9  : Hessian of the MSE w.r.t. the 5 Heston parameters at one Theta*, from the network
-    bates_on_heston  Table 10, Fig. 8 : Bates quotes calibrated with the HESTON network (rare / common jump / ATM weight)
-    bates            Table 11, Fig. 9 : Bates quotes calibrated with the BATES network (8 free)
-
-Run:  python calibrate.py <experiment> [demo|full] [path/to/model.pt]
-      e.g.  python calibrate.py heston3          python calibrate.py heston5 full
-Needs a trained network: results/network_<model>_<preset>_LATEST.txt (written by network.py) points to it,
-or give the model.pt path as third argument.
-
-Every run writes a NEW folder  results/calibration_<experiment>_<YYYY-MM-DD_HH-MM-SS>/  with
-report.txt, cases.csv (one row per calibration), summary.csv / quotes.csv / hessian.csv, and figures.
+"""calibrate.py - backward pass of the CaNN: calibration with the frozen network [p.9-10, Fig. 2(b), Sect. 3.4, 4.3-4.4].
+Differential Evolution [Table 1] searches the model parameters so that the network IVs match 35 synthetic market
+IVs (COS + Brent at known true parameters [Fig. 7]), objective Eq. (19). Experiments: heston3 (Table 7),
+heston5 (Table 8), hessian (Table 9), bates_on_heston (Table 10, Fig. 8), bates (Table 11, Fig. 9).
+Run: python calibrate.py <experiment> [demo|full] [path/to/model.pt]   (writes results/calibration_<experiment>_<date-time>/)
 """
 import os
 import sys
@@ -34,34 +13,34 @@ import multiprocessing
 import platform
 import datetime
 import numpy as np
-from scipy.optimize import differential_evolution          # the DE solver (SciPy, course environment)
+from scipy.optimize import differential_evolution
 import matplotlib
-matplotlib.use("Agg")                                       # draw to files only, no window needed
+matplotlib.use("Agg")                                       # files only, no display needed (Colab, servers)
 import matplotlib.pyplot as plt
 
 from pricing import heston_iv, bates_iv                     # slow "true" solver: COS + Brent [p.18-19]
 
-# Paper values that several experiments share
-TABLE6_SEARCH = {"rho": (-0.85, -0.05), "vbar": (0.05, 0.45), "gamma": (0.05, 0.75),   # paper [Table 6, p.20]
+# ---- paper values shared by several experiments ----
+TABLE6_SEARCH = {"rho": (-0.85, -0.05), "vbar": (0.05, 0.45), "gamma": (0.05, 0.75),   # paper [Table 6, p.20]:
                  "v0": (0.05, 0.45), "kappa": (0.1, 2.0)}                              # CaNN search space column
 BATES_SEARCH = {"rho": (-0.9, 0.0), "kappa": (0.1, 3.0), "vbar": (0.01, 0.5),          # paper [Table 10 p.22 and
                 "gamma": (0.01, 0.8), "v0": (0.01, 0.5),                                #  Table 11 p.24]
                 "lambdaJ": (0.0, 3.0), "muJ": (0.0, 0.4), "nuJ2": (0.0, 0.3)}         # paper [Table 11]
 DIFFUSION_TRUE = {"rho": -0.3, "kappa": 1.0, "vbar": 0.1, "gamma": 0.7, "v0": 0.1}      # paper [Tables 10, 11]
 
-# =============================== CONFIG (one place) ===============================
+# ===== CONFIG =====
 CAL_CONFIG = {
-    "experiment": "heston3",                                # our choice: default = first experiment of the order
-    "preset": "demo",                                       # our choice: quick run first
+    "experiment": "heston3",                                # default: first experiment in paper order
+    "preset": "demo",                                       # demo by default: minutes on a CPU
     "presets": {
-        "demo": {"n_cases": 100, "network_preset": "demo"},   # our choice (NOT IN PAPER): 100 random grid cases
+        "demo": {"n_cases": 100, "network_preset": "demo"},   # 100 random Table 6 cases: same design, short run
         "full": {"n_cases": None, "network_preset": "full"},  # paper [p.19-20]: all 5^5 = 3125 cases
     },
     # ---- market data: 35 quotes ----
-    # Paper conflict: Table 5 / p.19 text say 5 moneyness x 7 maturities, but list SIX moneyness levels.
-    # Fig. 8 and Fig. 9 (p.23-24) show 7 moneyness points 0.85, 0.90, ..., 1.15 and 5 maturities
-    # 0.5, 0.8, 1.0, 1.5, 2.0, and p.13 says "7 strike prices K and 5 time points". We use the figures' grid:
-    # it is the only one the paper specifies completely, and it gives 35 quotes.
+    # Table 5 and the p.19 text say 5 moneyness x 7 maturities but list six moneyness levels. Figs. 8-9
+    # (p.23-24) show 7 moneyness points 0.85, 0.90, ..., 1.15 and 5 maturities 0.5, 0.8, 1.0, 1.5, 2.0, and
+    # p.13 says "7 strike prices K and 5 time points". We use the figures' grid: it is the only one the paper
+    # specifies completely, and it gives 35 quotes.
     "market": {
         "r": 0.03,                                          # paper [Table 5, p.19]: r = 3%, fixed
         "m": (0.85, 0.90, 0.95, 1.00, 1.05, 1.10, 1.15),    # paper [Fig. 8, Fig. 9 axis markers; p.13 "7 strikes"]
@@ -73,17 +52,17 @@ CAL_CONFIG = {
     "de": {
         "strategy": "best1bin",                             # paper [Table 1, p.11]
         "mutation": (0.5, 1.0),                             # paper [Table 1]; SciPy draws F ~ U[0.5, 1) per generation
-        "recombination": 0.7,                               # paper [Table 1] (SciPy: per coordinate, see report)
+        "recombination": 0.7,                               # paper [Table 1]; SciPy applies it per coordinate
         "tol": 0.01,                                        # paper [Table 1]; SciPy rule std(J) <= atol + tol*|mean(J)|
-        "atol": 0.0,                                        # NOT IN PAPER: SciPy default
-        "maxiter": 1000,                                    # NOT IN PAPER: SciPy default cap on generations
-        "polish": False,                                    # NOT IN PAPER: our choice, paper describes pure DE
-        "init": "latinhypercube",                           # NOT IN PAPER: SciPy default (paper: "random positions", p.11)
+        "atol": 0.0,                                        # paper gives only tol; SciPy default 0, a purely relative rule
+        "maxiter": 1000,                                    # paper gives no cap; SciPy default, only a safety net
+        "polish": False,                                    # paper describes pure DE, so no final local polish
+        "init": "latinhypercube",                           # paper: "random positions" (p.11); SciPy's default random start
     },
-    "norm": "L1",                                           # NOT IN PAPER: ||Theta|| = sum |Theta_j| (p.20: "sum of their magnitude")
+    "norm": "L1",                                           # Eq. (19) leaves ||Theta|| open; L1 = "sum of their magnitude" (p.20)
     "seeds": {
-        "de": (0, 1, 2, 3, 4),                              # paper [p.19-20]: 5 DE seeds; the values are our choice
-        "cases": 2026,                                      # our choice: which 100 grid cases the demo preset uses
+        "de": (0, 1, 2, 3, 4),                              # paper [p.19-20]: 5 DE seeds; it gives no values, we use 0-4
+        "cases": 2026,                                      # fixes which 100 grid cases the demo preset uses
         "figure_seed": 2,                                   # paper [Table 11, Fig. 9]: "the random seed is 2"
     },
     "heston_grid": {                                        # paper [Table 6, p.20]: 5 equally spaced points each
@@ -94,8 +73,8 @@ CAL_CONFIG = {
         "heston3": {
             "kind": "grid", "network": "heston", "market_model": "heston",
             "free": ("rho", "vbar", "gamma"),               # paper [p.19-20, Table 7]: rho, vbar, gamma calibrated
-            "from_case": ("kappa", "v0"),                   # paper [p.19-20]: "fixed kappa", "known v0";
-                                                            #   set to each case's TRUE value: NOT IN PAPER, our reading
+            "from_case": ("kappa", "v0"),                   # paper [p.19-20]: "fixed kappa", "known v0"; the paper
+                                                            #   gives no values, so each case's true value is used
             "bounds": TABLE6_SEARCH,                        # paper [Table 6]
             "popsize": 15,                                  # paper [p.20]: 15 x Nv = 45
             "lam": 0.0,                                     # paper [footnote d, p.20]: lambda_bar = 0 for 3 parameters
@@ -119,7 +98,7 @@ CAL_CONFIG = {
         "hessian": {
             "kind": "hessian", "network": "heston", "market_model": "heston",
             "free": ("rho", "kappa", "gamma", "vbar", "v0"),   # paper [Table 9]: row/column order
-            # NOT IN PAPER: which Theta* Table 9 uses. Our choice: the centre of the Table 6 grid.
+            # the paper does not state the Theta* of Table 9; we use the centre of the Table 6 grid
             "theta_star": {"rho": -0.5, "kappa": 0.75, "gamma": 0.4, "vbar": 0.25, "v0": 0.25},
             "paper": {"table": "Table 9, p.21",
                       "lower": [[2.79e-2], [1.14e-2, 8.20e-3], [-2.88e-2, -1.76e-2, 4.11e-2],
@@ -132,7 +111,7 @@ CAL_CONFIG = {
             "bounds": {k: BATES_SEARCH[k] for k in ("rho", "kappa", "vbar", "gamma", "v0")},   # paper [Table 10]
             "popsize": 10,                                  # paper [p.19 -> Table 1]: population 50 = 10 x 5
             "lam": 1e-6,                                    # paper [footnote d]: more than 3 parameters
-            "cases": [                                      # paper [Table 10, p.22]; nuJ2 = 0.1^2 (rendered PDF)
+            "cases": [                                      # paper [Table 10, p.22]; nu_J = 0.1, so nuJ2 = 0.01
                 {"name": "rare_jump", "atm_weight": 1.0,
                  "true": {**DIFFUSION_TRUE, "lambdaJ": 0.1, "muJ": 0.1, "nuJ2": 0.01},
                  "paper": {"rho": -0.284, "kappa": 1.140, "vbar": 0.100, "gamma": 0.728, "v0": 0.103,
@@ -161,13 +140,13 @@ CAL_CONFIG = {
             ],
         },
     },
-    "results_dir": "results",                               # project rule: tables and figures for Viktor go here
-    "workers": 1,                                           # our choice: processes for the grid (1 = serial)
-    "progress_every": 20,                                   # our choice: print a line every 20 grid cases
+    "results_dir": "results",                               # tables and figures for the report
+    "workers": 1,                                           # 1 = serial; main.py uses more, results are the same
+    "progress_every": 20,                                   # print a progress line every 20 grid cases
 }
 
 
-# ============================ small helpers ============================
+# ---- small helpers ----
 def now_stamp():
     """Local date and time, for file names (no ':' on Windows) and as readable ISO text."""
     t = datetime.datetime.now().astimezone()
@@ -184,24 +163,23 @@ def get_pricer(model):
 
 
 def l1_norm(pop):
-    """||Theta|| for every candidate (row). NOT IN PAPER which norm; our choice L1 = sum |Theta_j| (p.20 wording)."""
+    """||Theta|| = sum |Theta_j| for every candidate (row), the L1 norm [p.20: "sum of their magnitude"]."""
     return np.abs(pop).sum(axis=1)
 
 
-# ============================ market data (Table 5, Figs. 8-9) ============================
+# ---- market data [Table 5, Figs. 8-9] ----
 def market_grid(cfg=CAL_CONFIG):
-    """The 35 (tau, m) points of one implied-vol surface. Order: maturity outer, moneyness inner,
-    so  values.reshape(n_tau, n_m)  gives one smile per row. Returns tau (35,), m (35,)."""
+    """The 35 (tau, m) points [Figs. 8-9]. Maturity outer, moneyness inner, so values.reshape(n_tau, n_m)
+    gives one smile per row. Returns tau (35,), m (35,)."""
     taus = np.asarray(cfg["market"]["tau"], dtype=np.float64)
     ms = np.asarray(cfg["market"]["m"], dtype=np.float64)
-    tau, m = np.meshgrid(taus, ms, indexing="ij")           # (n_tau, n_m) each
-    return tau.ravel(), m.ravel()                           # 5 x 7 = 35 points
+    tau, m = np.meshgrid(taus, ms, indexing="ij")
+    return tau.ravel(), m.ravel()
 
 
 def market_quotes(params, tau, m, model, N, L):
-    """Synthetic market implied vols sigma* at the TRUE parameters [p.18-19, Fig. 7]: COS price of the put,
-    then Brent. Put and call give the same IV [p.18], so the put pricer serves OTM calls too [p.19].
-    params: dict with r and the model parameters. Returns (35,) float64; raises if a quote cannot be inverted."""
+    """Synthetic market IVs sigma* at the true parameters: COS put price, then Brent [p.18-19, Fig. 7].
+    Put and call give the same IV [p.18], so the put pricer also serves OTM calls [p.19]. Raises if not invertible."""
     iv_fn = get_pricer(model)
     out = np.array([iv_fn(m=mi, tau=ti, N=N, L=L, **params) for ti, mi in zip(tau, m)])
     if not np.all(np.isfinite(out)):                        # a nan would poison J silently
@@ -214,36 +192,35 @@ def quote_weights(m, atm_weight):
     return np.where(np.isclose(m, 1.0), atm_weight, 1.0)
 
 
-# ============================ test design (Table 6) ============================
+# ---- test design [Table 6] ----
 def heston_test_cases(cfg=CAL_CONFIG):
-    """All 5^5 = 3125 true parameter sets of Table 6: 5 equally spaced points per parameter [p.19-20].
-    Returns a list of dicts (r included)."""
+    """All 5^5 = 3125 true parameter sets of Table 6, 5 equally spaced points per parameter [p.19-20]."""
     g = cfg["heston_grid"]
     names = ("rho", "vbar", "gamma", "v0", "kappa")         # Table 6 row order
-    axes = [np.linspace(g[k][0], g[k][1], g["points"]) for k in names]   # e.g. rho: -0.75, -0.625, ..., -0.25
+    axes = [np.linspace(g[k][0], g[k][1], g["points"]) for k in names]
     return [dict(zip(names, vals), r=cfg["market"]["r"]) for vals in itertools.product(*axes)]
 
 
 def select_cases(cases, n, seed):
-    """All cases (n None, full preset) or n random distinct ones (demo preset, our choice), in grid order."""
+    """All case indices (n None, full preset) or n random distinct ones in grid order (demo preset)."""
     if n is None or n >= len(cases):
         return list(range(len(cases)))
     idx = np.random.default_rng(seed).choice(len(cases), size=n, replace=False)
     return sorted(int(i) for i in idx)
 
 
-# ============================ the network as a fast pricer ============================
+# ---- the network as a fast pricer ----
 def load_network(model, net_preset, model_path=None, cfg=CAL_CONFIG):
-    """Frozen network + its input names. Default path: the newest run of network.py for this model and preset
-    (results/network_<model>_<preset>_LATEST.txt). Returns (net, input_names, checkpoint dict, path)."""
-    import network as NET                                   # imported here: torch is only needed from this point on
+    """Frozen network and its input names, by default from the newest network.py run (network_<model>_<preset>_LATEST.txt).
+    Returns (net, input_names, checkpoint dict, path)."""
+    import network as NET                                   # torch is only needed from here on
     if model_path is None:
         latest = os.path.join(cfg["results_dir"], f"network_{model}_{net_preset}_LATEST.txt")
         if not os.path.exists(latest):
             raise FileNotFoundError(f"{latest} not found. Train first: python network.py {net_preset} {model}, "
                                     f"or pass the model.pt path as third argument.")
         model_path = os.path.join(open(latest).read().strip(), "model.pt")
-    if not os.path.exists(model_path):                      # wrong path given, or model.pt moved/deleted
+    if not os.path.exists(model_path):
         raise FileNotFoundError(f"{model_path} not found (wrong path given, or the run folder was moved "
                                 f"or model.pt deleted). Retrain: python network.py {net_preset} {model}")
     net, ck = NET.load_model(model_path)                    # frozen [p.2, p.9]: weights never change below
@@ -259,7 +236,7 @@ def make_predictor(net):
 
 
 def check_search_box(bounds, free, ck):
-    """Warn where the DE search box leaves the box the network was trained on (extrapolation, NOT IN PAPER check)."""
+    """Warnings where the DE search box leaves the network's training box (the network would extrapolate)."""
     names = [str(s) for s in ck["input_names"]]
     msgs = []
     for p in free:
@@ -270,12 +247,10 @@ def check_search_box(bounds, free, ck):
     return msgs
 
 
-# ============================ objective Eq. (19) ============================
+# ---- objective Eq. (19) ----
 def build_inputs(pop, free, fixed, tau, m, input_names):
-    """Network input rows for a whole population [Sect. 3.4.3].
-    pop: (S, Nv) candidate Theta's, columns in the order of `free`; fixed: dict of known inputs (r, and fixed
-    model parameters); tau, m: (n,) market grid. Returns X (S*n, d), columns in the network input order;
-    rows s*n ... s*n+n-1 belong to candidate s."""
+    """Network input rows for a whole population [Sect. 3.4.3]; pop (S, Nv) in the order of `free`.
+    Returns X (S*n, d) in network input order; rows s*n ... s*n+n-1 belong to candidate s."""
     pop = np.atleast_2d(pop)
     S, n, d = len(pop), len(tau), len(input_names)
     X = np.empty((S, n, d))
@@ -283,39 +258,36 @@ def build_inputs(pop, free, fixed, tau, m, input_names):
         if name in free:
             X[:, :, j] = pop[:, free.index(name)][:, None]  # same Theta for all n quotes of a candidate
         elif name == "tau":
-            X[:, :, j] = tau[None, :]                       # contract data: same for every candidate
+            X[:, :, j] = tau[None, :]
         elif name == "m":
             X[:, :, j] = m[None, :]
         elif name in fixed:
-            X[:, :, j] = fixed[name]                        # r, and e.g. kappa, v0 in the 3-parameter case
+            X[:, :, j] = fixed[name]                        # r, and kappa, v0 in the 3-parameter case
         else:
             raise KeyError(f"network input '{name}' is neither free, fixed, tau nor m")
     return X.reshape(S * n, d)
 
 
 def objective_parts(pop, predict, sigma_star, weights, lam, free, fixed, tau, m, input_names):
-    """Eq. (19) for every candidate. Returns J (S,), misfit (S,) = weighted squared errors, penalty (S,)."""
+    """Eq. (19) for every candidate [p.19]. Returns J (S,), misfit (S,) = weighted squared errors, penalty (S,)."""
     pop = np.atleast_2d(pop)
     n = len(tau)
-    iv = predict(build_inputs(pop, free, fixed, tau, m, input_names)).reshape(len(pop), n)   # ONE network call
-    misfit = (weights * (iv - sigma_star) ** 2).sum(axis=1)  # sum_i w_i (sigma_ANN - sigma*)^2
-    penalty = lam * l1_norm(pop)                            # lambda_bar * ||Theta||
+    iv = predict(build_inputs(pop, free, fixed, tau, m, input_names)).reshape(len(pop), n)   # one network call
+    misfit = (weights * (iv - sigma_star) ** 2).sum(axis=1)
+    penalty = lam * l1_norm(pop)
     return misfit + penalty, misfit, penalty
 
 
 def calibrate_one(predict, sigma_star, weights, free, bounds, fixed, tau, m, input_names,
                   popsize, lam, seed, de_cfg):
-    """One calibration with DE [Sect. 3.4.2, Table 1]: argmin_Theta J(Theta), Eq. (7) + (19).
-    Returns dict: theta (dict), J, misfit, penalty, MJ = J/N [Table 7 caption], nfev = candidates evaluated
-    (counted HERE: with vectorized=True SciPy's own res.nfev counts calls of f, i.e. network calls),
-    fe_quotes = N * nfev (paper's "function evaluations", our reading of p.20), network_calls, nit, converged,
-    seconds."""
+    """One DE calibration [Sect. 3.4.2, Table 1], argmin of Eq. (19). nfev counts candidates here (vectorized SciPy's
+    res.nfev counts calls); fe_quotes = 35 x nfev, the paper's FE in our reading of p.20. MJ = J/N [Table 7 caption]."""
     counter = {"candidates": 0, "first_S": None}
 
     def f(x):                                               # SciPy vectorized: x has shape (Nv, S)
-        pop = np.asarray(x).reshape(len(free), -1).T        # -> (S, Nv): one candidate per row
-        counter["candidates"] += len(pop)                   # candidates evaluated (SciPy counts calls instead)
-        counter["first_S"] = counter["first_S"] or len(pop) # size of the first population (test: popsize x Nv)
+        pop = np.asarray(x).reshape(len(free), -1).T
+        counter["candidates"] += len(pop)
+        counter["first_S"] = counter["first_S"] or len(pop) # first population size (tests check popsize x Nv)
         return objective_parts(pop, predict, sigma_star, weights, lam, free, fixed, tau, m, input_names)[0]
 
     t0 = time.perf_counter()
@@ -333,8 +305,9 @@ def calibrate_one(predict, sigma_star, weights, free, bounds, fixed, tau, m, inp
             "nit": int(res.nit), "converged": bool(res.success), "seconds": seconds, "first_S": counter["first_S"]}
 
 
-# ============================ experiments ============================
+# ---- experiments ----
 def _csv_line(values):
+    """One CSV line; floats with 10 significant digits."""
     return ",".join(f"{v:.10g}" if isinstance(v, float) else str(v) for v in values) + "\n"
 
 
@@ -360,7 +333,7 @@ def _grid_case(task, predict=None):
         sigma_star = market_quotes(true, tau, m, exp["market_model"], mk["N_cos"], mk["L_cos"])
     except ValueError:                                      # quote not invertible: counted as skipped
         return cid, None
-    fixed = {"r": true["r"], **{p: true[p] for p in exp["from_case"]}}   # known inputs of this case
+    fixed = {"r": true["r"], **{p: true[p] for p in exp["from_case"]}}
     rows = []
     for seed in cfg["seeds"]["de"]:                         # DE is seeded, so the order of cases does not matter
         res = calibrate_one(predict, sigma_star, weights, free, exp["bounds"], fixed, tau, m, names,
@@ -376,9 +349,8 @@ def _grid_case(task, predict=None):
 
 def run_grid(exp, cfg, predict, names, case_ids, cases, tau, m, csv_path, log=print, model_path=None,
              partial_path=None):
-    """Tables 7 / 8: calibrate every selected grid case with every DE seed.
-    cfg["workers"] > 1: cases run in parallel processes (needs model_path; networks then run on the CPU).
-    partial_path: every finished case is appended there, and a later call with the same network skips it."""
+    """Tables 7 / 8: every selected grid case with every DE seed; workers > 1 runs cases in parallel (needs model_path).
+    partial_path: every finished case is appended there, so a later call with the same network skips it."""
     free = list(exp["free"])
     cols = (["case", "seed"] + [f"true_{p}" for p in ("rho", "vbar", "gamma", "v0", "kappa")]
             + [f"cal_{p}" for p in free] + [f"absdev_{p}" for p in free]
@@ -431,7 +403,7 @@ def run_grid(exp, cfg, predict, names, case_ids, cases, tau, m, csv_path, log=pr
 
 
 def summarize_grid(rows, free):
-    """Means as reported in Tables 7 / 8, plus median / max deviation and the share of runs stopped by tol (ours)."""
+    """Means as in Tables 7 / 8, plus median / max deviation and the share of runs stopped by tol."""
     a = lambda c: np.array([r[c] for r in rows], dtype=float)
     s = {"n_runs": len(rows), "converged_share": float(a("converged").mean())}
     for p in free:
@@ -444,8 +416,8 @@ def summarize_grid(rows, free):
 
 
 def run_single(exp, cfg, predict, names, tau, m, csv_path, log=print):
-    """Tables 10 / 11: each case once per DE seed. Also the 'ground' total squared error [Table 10 caption]:
-    sum_i (sigma*_i - sigma_COS(Theta_dagger)_i)^2, with COS + Brent at the calibrated parameters."""
+    """Tables 10 / 11: each case once per DE seed, plus the ground total squared error of the Table 10 caption,
+    sum_i (sigma*_i - sigma_COS(Theta_dagger)_i)^2 with COS + Brent at the calibrated parameters."""
     free, mk = list(exp["free"]), cfg["market"]
     calib_iv = get_pricer(exp["calib_model"])
     cols = ["case", "seed"] + [f"cal_{p}" for p in free] + ["J", "misfit", "penalty", "MJ", "tse_ground",
@@ -476,10 +448,8 @@ def run_single(exp, cfg, predict, names, tau, m, csv_path, log=print):
 
 
 def hessian_mse(net, theta_star, free, fixed, tau, m, input_names, sigma_star):
-    """Table 9 [p.21]: Hessian of the MSE (no regularization) w.r.t. the free parameters at theta_star,
-    by automatic differentiation through the frozen network [p.8: chain rule through Eq. (10)].
-    Computed on a float64 copy of the network so the second derivatives are not float32 noise.
-    Returns H (Nv, Nv) numpy and the MSE value."""
+    """Table 9 [p.21]: Hessian of the MSE (no penalty) w.r.t. the free parameters at theta_star, by autograd through
+    the frozen network [p.8], on a float64 copy so second derivatives are not float32 noise. Returns (H, MSE)."""
     import copy
     import torch
     net64 = copy.deepcopy(net).double().cpu()               # same weights, float64; the original stays untouched
@@ -490,7 +460,7 @@ def hessian_mse(net, theta_star, free, fixed, tau, m, input_names, sigma_star):
 
     def mse(theta):                                         # theta (Nv,) -> scalar MSE over the 35 quotes
         X = base.clone()
-        X[:, idx] = theta.expand(len(base), -1)             # put theta into the free columns of every row
+        X[:, idx] = theta.expand(len(base), -1)
         return torch.mean((net64(X) - target) ** 2)
 
     th = torch.tensor(theta0[0], dtype=torch.float64)
@@ -498,13 +468,14 @@ def hessian_mse(net, theta_star, free, fixed, tau, m, input_names, sigma_star):
     return H.numpy(), float(mse(th))
 
 
-# ============================ figures ============================
+# ---- figures ----
 INK, INK2, GRID, SURFACE = "#0b0b0b", "#52514e", "#e3e2de", "#fcfcfb"   # same chart style as network.py
-SERIES = ("#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4")       # categorical slots 1-5 (validated)
+SERIES = ("#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4")       # categorical colours 1-5
 MARKERS = ("o", "s", "^", "D", "v")                                     # second cue next to colour
 
 
 def _style(ax):
+    """Shared axis style: light background and grid, no top/right spines."""
     ax.set_facecolor(SURFACE)
     ax.grid(True, color=GRID, linewidth=0.6)
     ax.set_axisbelow(True)
@@ -546,7 +517,7 @@ def figure_smiles(sigma_star, sigma_cal, tau, m, title, path):
         ax.plot(ms, S[k], color=c, linewidth=2, marker=MARKERS[k % 5], markersize=5, label=f"tau = {t:g}")
         ax.plot(ms, C[k], color=c, linewidth=1.5, linestyle="--", marker=MARKERS[k % 5], markersize=5,
                 markerfacecolor=SURFACE)
-    # 5 lines often lie close together: identity comes from the legend + marker shape, not from end labels
+    # the 5 lines often lie close together, so a legend + marker shape identify them, not end labels
     ax.set_xlabel("moneyness  m = S0/K", color=INK)
     ax.set_ylabel("implied volatility", color=INK)
     ax.set_title(title + "\nsolid = market (COS + Brent at true parameters), dashed = calibrated", color=INK,
@@ -557,8 +528,9 @@ def figure_smiles(sigma_star, sigma_cal, tau, m, title, path):
     plt.close(fig)
 
 
-# ============================ report ============================
+# ---- report ----
 def _header(info):
+    """Common report lines: run, environment, network, market grid, DE and objective settings, warnings."""
     de = info["cfg"]["de"]
     return [f"CALIBRATION REPORT (backward pass)   run {info['run_id']}",
             f"experiment           : {info['experiment']}   preset {info['preset']}",
@@ -583,6 +555,7 @@ def _header(info):
 
 
 def report_grid(info, summary, skipped):
+    """Report lines for Tables 7 / 8: our means next to the paper's."""
     exp, free, P = info["exp"], list(info["exp"]["free"]), info["exp"]["paper"]
     L = _header(info) + [
         f"cases                : {info['n_cases']} of 3125 grid cases [Table 6] x {len(info['cfg']['seeds']['de'])} seeds "
@@ -607,6 +580,7 @@ def report_grid(info, summary, skipped):
 
 
 def report_single(info, results):
+    """Report lines for Tables 10 / 11: per case the true, paper and calibrated values for every seed."""
     exp, free = info["exp"], list(info["exp"]["free"])
     L = _header(info)
     for res in results:
@@ -626,6 +600,7 @@ def report_single(info, results):
 
 
 def report_hessian(info, H, mse_value):
+    """Report lines for Table 9: our Hessian and the paper's (lower triangles) and the diagonal ratios."""
     free, P = list(info["exp"]["free"]), info["exp"]["paper"]
     L = _header(info) + [f"Theta* (NOT IN PAPER, our choice: Table 6 grid centre): {info['exp']['theta_star']}",
                          f"MSE at Theta* (network vs COS quotes): {mse_value:.3e}", "",
@@ -642,7 +617,7 @@ def report_hessian(info, H, mse_value):
     return L
 
 
-# ============================ main ============================
+# ---- main ----
 def run(cfg=CAL_CONFIG, experiment=None, preset=None, model_path=None, log=print):
     """One experiment end to end. Returns (run_dir, result object)."""
     experiment = experiment or cfg["experiment"]

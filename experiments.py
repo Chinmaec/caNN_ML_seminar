@@ -1,19 +1,7 @@
-"""experiments.py - Block E: the Sect. 4.1 figures (Figs. 3-5) and one paper-vs-ours summary for the report.
-
-What this file does:
-    1. fig3        Fig. 3 [p.14]: Heston implied-vol smiles vs strike K when gamma or rho is varied,
-                   reference parameters of p.14. Prices by COS (pricing.py), NOT the paper's PDE solver (our choice,
-                   decision (a)). Every price is ALSO computed with Heston's own formula (Heston 1993, paper ref [17]),
-                   an independent integral, and the largest COS-vs-Heston difference is written to the report.
-    2. landscapes  Figs. 4-5 [p.16]: log10 of the MSE objective over two parameters, 35 market quotes.
-                   Left panel: model IVs from COS + Brent ("ground-truth loss surface", p.21).
-                   Right panel (OUR EXTRA, decision (d)): model IVs from the frozen Heston network = what DE sees.
-    3. summary     Reads the newest runs of network.py and calibrate.py and writes ONE table ours vs paper
-                   (Tables 4, 7, 8, 9, 10, 11) for the report.
-
-Run:  python experiments.py [demo|full] [all|fig3|landscapes|summary]       (default: demo all)
-      demo/full only decides WHICH network and calibration runs are used (landscape right panel, summary).
-Every run writes a NEW folder  results/experiments_<preset>_<YYYY-MM-DD_HH-MM-SS>/  with report.txt, CSVs, figures.
+"""experiments.py - Fig. 3 [p.14], the loss landscapes of Figs. 4-5 [p.16], and one ours-vs-paper summary
+(Tables 4, 7-11) for the report. Fig. 3 prices use COS and are checked against Heston's own formula.
+Run: python experiments.py [demo|full] [all|fig3|landscapes|summary]   (default: demo all)
+demo/full only selects which network and calibration runs are used. Writes results/experiments_<preset>_<date-time>/.
 """
 import os
 import sys
@@ -25,9 +13,9 @@ import warnings
 import platform
 import numpy as np
 import scipy
-from scipy.integrate import quad, IntegrationWarning       # numerical integral for Heston's formula
+from scipy.integrate import quad, IntegrationWarning
 import matplotlib
-matplotlib.use("Agg")                                      # draw to files only, no window needed
+matplotlib.use("Agg")                                      # files only, no display needed (Colab, servers)
 import matplotlib.pyplot as plt
 from matplotlib.colors import LinearSegmentedColormap
 
@@ -35,9 +23,9 @@ from pricing import heston_put_cos, implied_vol_put        # COS price + Brent I
 from calibrate import (CAL_CONFIG, TABLE6_SEARCH, market_grid, market_quotes, build_inputs,
                        load_network, make_predictor, now_stamp)   # same market setup as the calibration
 
-# =============================== CONFIG (one place) ===============================
+# ===== CONFIG =====
 EXP_CONFIG = {
-    "preset": "demo",                                      # our choice: default, like the other blocks
+    "preset": "demo",                                      # demo by default, like the other modules
     "presets": {"demo": {"network_preset": "demo"},        # which trained network / calibration runs to use
                 "full": {"network_preset": "full"}},
     # ---- Fig. 3 [p.14] ----
@@ -45,47 +33,47 @@ EXP_CONFIG = {
         "ref": {"tau": 2.0, "S0": 100.0, "kappa": 0.1, "gamma": 0.1,     # paper [p.14]: T = 2, S0 = 100, kappa, gamma
                 "vbar": 0.1, "rho": -0.75, "v0": 0.05, "r": 0.05},       # paper [p.14]: vbar, rho, v0, r
         "gammas": (0.10, 0.30, 0.50, 0.90),                # paper [Fig. 3 left legend]
-        # Paper conflict: p.14 text says the gamma panel has rho = 0, but the plotted curves match rho = -0.75
-        # (the p.14 reference value): e.g. gamma = 0.9 has its minimum ~10% at K = 120 only with rho = -0.75.
-        # Our choice: reproduce the FIGURE. Set to 0.0 to follow the text instead.
+        # The p.14 text says the gamma panel has rho = 0, but the plotted curves match rho = -0.75 (the p.14
+        # reference value): gamma = 0.9 has its minimum ~10% at K = 120 only with rho = -0.75.
+        # We reproduce the figure; set this to 0.0 to follow the text instead.
         "gamma_panel_rho": -0.75,
         "rhos": (0.0, -0.25, -0.50, -0.90),                # paper [Fig. 3 right legend]; gamma = reference 0.1
-        "K": (40.0, 200.0, 33),                            # paper [Fig. 3 x-axis 40..200]; 33 points (step 5) = our choice
-        # NOT IN PAPER, our choice: N = 4000 (paper default 1500, p.17). The gamma = 0.9 line is outside the
-        # training range (gamma <= 0.8, Table 3) and far from the Feller condition; there N = 1500 is off by
-        # 1.6e-6 in price vs the Heston formula, N = 4000 agrees to ~1e-11 (found by the check below).
+        "K": (40.0, 200.0, 33),                            # paper [Fig. 3 x-axis 40..200]; 33 points = step 5
+        # Paper default N = 1500 [p.17] is off by 1.6e-6 in price on the gamma = 0.9 line (outside the training
+        # range gamma <= 0.8 [Table 3], far from the Feller condition); N = 4000 agrees with the formula to ~1e-11.
         "N_cos": 4000, "L_cos": 50.0,
-        "tol_price": 1e-7,                                # NOT IN PAPER, our choice: max |COS - Heston formula| per unit strike
+        "tol_price": 1e-7,                                # max |COS - Heston formula| per unit strike for PASS
     },
     # ---- Figs. 4-5 [p.16] ----
     "landscapes": {
-        # the 3 parameters NOT varied: NOT IN PAPER, our choice = Table 6 grid centre (decision (b)); r = Table 5
+        # the 3 parameters not varied are not given in the paper; we use the Table 6 grid centre, r from Table 5
         "base": {"rho": -0.5, "vbar": 0.25, "gamma": 0.4, "v0": 0.25, "kappa": 0.75},
         "plots": (                                         # true values: paper [Fig. 4 and Fig. 5 captions, p.16]
             {"name": "fig4a_v0_kappa",    "x": "kappa", "y": "v0",    "true": {"kappa": 1.0, "v0": 0.2}},
             {"name": "fig4b_vbar_kappa",  "x": "kappa", "y": "vbar",  "true": {"kappa": 1.0, "vbar": 0.2}},
             {"name": "fig5_gamma_kappa",  "x": "kappa", "y": "gamma", "true": {"kappa": 1.0, "gamma": 0.25}},
         ),
-        "bounds": TABLE6_SEARCH,                           # NOT IN PAPER, our choice: axes = Table 6 search spaces
-        "grid_points": 41,                                 # NOT IN PAPER, our choice: 41 x 41 per plot
+        "bounds": TABLE6_SEARCH,                           # axis ranges not given; Table 6 search spaces, where DE searches
+        "grid_points": 41,                                 # resolution not given; 41 x 41 points per plot
         # 35 quotes, r, COS settings: taken from calibrate.CAL_CONFIG["market"] (Figs. 8-9 grid, Table 5, p.17)
-        # objective = MSE over the 35 quotes [Fig. 4 caption]; log base NOT IN PAPER, our choice log10
+        # objective = MSE over the 35 quotes [Fig. 4 caption]; the log base is not given, we plot log10
     },
-    "results_dir": "results",                              # project rule: figures/tables for Viktor go here
+    "results_dir": "results",                              # tables and figures for the report
 }
 
-# chart style: the same tokens as data_gen.py / network.py / calibrate.py
+# chart style: the same as data_gen.py / network.py / calibrate.py
 INK, INK2, GRID, SURFACE = "#0b0b0b", "#52514e", "#e3e2de", "#fcfcfb"
-SERIES = ("#2a78d6", "#eb6834", "#1baf7a", "#eda100")     # categorical slots 1-4 (fixed order)
+SERIES = ("#2a78d6", "#eb6834", "#1baf7a", "#eda100")     # categorical colours 1-4
 MARKERS = ("o", "s", "^", "D")                             # second cue next to colour
-# sequential blue ramp (steps 100 -> 700), reversed so the LOW objective (the minimum) is the darkest
+# sequential blue ramp, reversed so the LOW objective (the minimum) is the darkest
 SEQ = LinearSegmentedColormap.from_list("seq_blue_r", ["#0e3d7e", "#1b64be", "#338ced", "#84b9f3", "#cce3fd"])
 
 
-# ============================ small helpers ============================
+# ---- small helpers ----
 def _style(ax):
+    """Shared axis style: light background and grid, no top/right spines."""
     ax.set_facecolor(SURFACE)
-    ax.grid(True, color=GRID, linewidth=0.6)               # recessive grid
+    ax.grid(True, color=GRID, linewidth=0.6)
     ax.set_axisbelow(True)
     for s in ("top", "right"):
         ax.spines[s].set_visible(False)
@@ -103,15 +91,12 @@ def environment_line():
             f"matplotlib {matplotlib.__version__} | torch {tv}")
 
 
-# ============================ 1. Fig. 3 + independent price check ============================
+# ---- 1. Fig. 3 and the independent price check ----
 def heston_put_formula(m, tau, r, rho, kappa, gamma, vbar, v0):
-    """Heston European put per unit strike (K = 1, S0 = m) from Heston's own formula - an INDEPENDENT check of COS.
-    NOT IN PAPER (Heston 1993 = paper ref [17]). Written out here on purpose: it does not call pricing.heston_cf
-    and uses no cosine expansion, only a numerical integral.
-        call = S0 P1 - K e^{-r tau} P2,   P_j = 1/2 + (1/pi) int_0^inf Re[ e^{-iu ln K} f_j(u) / (iu) ] du
-        put  = call - S0 + K e^{-r tau}   (put-call parity)
-    f_j in the 'little trap' form of Albrecher et al. (2007): same function as Heston (1993), but without the
-    jump of the complex logarithm for long maturities."""
+    """Heston put per unit strike (K = 1, S0 = m) from Heston's own formula (Heston 1993, paper ref. [17]): an
+    independent check of COS that uses neither pricing.heston_cf nor a cosine expansion, only a numerical integral."""
+    # call = S0 P1 - K e^{-r tau} P2,  P_j = 1/2 + (1/pi) int_0^inf Re[e^{-iu ln K} f_j(u) / (iu)] du;  put by parity.
+    # f_j in the 'little trap' form of Albrecher et al. (2007): same function, no branch jump of the complex log.
     x = np.log(m)                                          # ln S0 (K = 1, so ln K = 0)
 
     def f(u, j):
@@ -133,20 +118,20 @@ def heston_put_formula(m, tau, r, rho, kappa, gamma, vbar, v0):
 
 
 def fig3_data(cfg=EXP_CONFIG):
-    """Smiles of Fig. 3. Returns list of dict rows: panel, value, K, m, price_cos, price_formula, iv_cos, iv_formula.
+    """Smiles of Fig. 3 as rows: panel, value, K, m, price_cos, price_formula, iv_cos, iv_formula.
     Prices are per unit strike (K = 1, m = S0/K); the implied vol is the same as for strike K and spot S0 [p.5]."""
     c = cfg["fig3"]
     ref = c["ref"]
     Ks = np.linspace(*c["K"])
     rows = []
     cases = [("gamma", g, {"gamma": g, "rho": c["gamma_panel_rho"]}) for g in c["gammas"]] + \
-            [("rho", r, {"rho": r}) for r in c["rhos"]]     # left: gamma varied (rho see config); right: rho varied
+            [("rho", r, {"rho": r}) for r in c["rhos"]]     # left panel: gamma varied; right panel: rho varied
     with np.errstate(all="ignore"):
         for panel, value, change in cases:
             p = {k: ref[k] for k in ("tau", "r", "rho", "kappa", "gamma", "vbar", "v0")}
             p.update(change)
             for K in Ks:
-                m = ref["S0"] / K                           # moneyness m = S0/K [p.5]
+                m = ref["S0"] / K
                 pc = heston_put_cos(m, N=c["N_cos"], L=c["L_cos"], **p)
                 pf = heston_put_formula(m, **p)
                 rows.append({"panel": panel, "value": value, "K": K, "m": m, "price_cos": pc, "price_formula": pf,
@@ -156,7 +141,7 @@ def fig3_data(cfg=EXP_CONFIG):
 
 
 def fig3_check(rows, tol):
-    """Largest COS-vs-formula differences. PASS if every price differs by less than tol (our choice)."""
+    """Largest COS-vs-formula differences; PASS if every price differs by less than tol."""
     dp = np.array([abs(r["price_cos"] - r["price_formula"]) for r in rows])
     div = np.array([abs(r["iv_cos"] - r["iv_formula"]) for r in rows])
     return {"max_price_diff": float(dp.max()), "max_iv_diff": float(np.nanmax(div)),
@@ -185,7 +170,7 @@ def fig3_figure(rows, path, gamma_panel_rho=-0.75):
     plt.close(fig)
 
 
-# ============================ 2. Figs. 4-5: loss landscapes ============================
+# ---- 2. Figs. 4-5: loss landscapes ----
 def landscape_axes(plot, cfg=EXP_CONFIG):
     """The two parameter axes of one plot: grid_points equally spaced values in the Table 6 search space."""
     c = cfg["landscapes"]
@@ -194,8 +179,8 @@ def landscape_axes(plot, cfg=EXP_CONFIG):
 
 
 def landscape_setup(plot, cfg=EXP_CONFIG, cal_cfg=CAL_CONFIG):
-    """Market quotes sigma* at the true parameters (COS + Brent, 35 quotes, exactly as in calibrate.py) and the
-    dict of the 3 fixed parameters + r. Returns (true dict, sigma_star (35,), tau (35,), m (35,))."""
+    """Market quotes sigma* at the true parameters (COS + Brent, 35 quotes, as in calibrate.py).
+    Returns (true dict with r and all 5 parameters, sigma_star (35,), tau (35,), m (35,))."""
     mk = cal_cfg["market"]
     tau, m = market_grid(cal_cfg)                         # 7 moneyness x 5 maturities [Figs. 8-9, p.13]
     true = {"r": mk["r"], **cfg["landscapes"]["base"], **plot["true"]}
@@ -223,20 +208,20 @@ def landscape_cos(plot, cfg=EXP_CONFIG, cal_cfg=CAL_CONFIG, log=print):
 
 
 def landscape_network(plot, predict, input_names, cfg=EXP_CONFIG, cal_cfg=CAL_CONFIG):
-    """Same log10 MSE, but model IVs from the frozen network: exactly the objective DE minimises in calibrate.py
+    """Same log10 MSE with model IVs from the frozen network: the objective DE minimises in calibrate.py
     (weights 1, lambda_bar 0, divided by N). All grid points go through the network in ONE call [Sect. 3.4.3]."""
     xs, ys = landscape_axes(plot, cfg)
     true, sigma_star, tau, m = landscape_setup(plot, cfg, cal_cfg)
     X, Y = np.meshgrid(xs, ys)                             # X[i, j] = xs[j], Y[i, j] = ys[i]
     pop = np.column_stack([X.ravel(), Y.ravel()])          # one "candidate" per grid point
     free = [plot["x"], plot["y"]]
-    fixed = {k: v for k, v in true.items() if k not in free}  # r and the 3 fixed model parameters
+    fixed = {k: v for k, v in true.items() if k not in free}
     iv = predict(build_inputs(pop, free, fixed, tau, m, input_names)).reshape(len(pop), len(tau))
     return np.log10(np.mean((iv - sigma_star) ** 2, axis=1)).reshape(X.shape)
 
 
 def landscape_stats(Z, plot, cfg=EXP_CONFIG):
-    """Where the grid minimum is versus the truth, and how flat the valley is along each axis (ours, for the text)."""
+    """Grid minimum versus the truth, and how flat the valley is along each axis (for the report text)."""
     xs, ys = landscape_axes(plot, cfg)
     i, j = np.unravel_index(np.nanargmin(Z), Z.shape)
     tx, ty = plot["true"][plot["x"]], plot["true"][plot["y"]]
@@ -249,7 +234,7 @@ def landscape_stats(Z, plot, cfg=EXP_CONFIG):
 
 
 def landscape_figure(plot, Z_cos, Z_net, path, cfg=EXP_CONFIG):
-    """Left: COS (paper Figs. 4-5). Right: frozen network (our extra). Same colour levels, star = truth."""
+    """Left: COS (paper Figs. 4-5). Right: frozen network (our addition). Same colour levels, star = truth."""
     xs, ys = landscape_axes(plot, cfg)
     panels = [("COS + Brent (paper Figs. 4-5)", Z_cos)] + ([("frozen network (our extra)", Z_net)]
                                                             if Z_net is not None else [])
@@ -289,7 +274,7 @@ def save_grid_csv(path, plot, Z_cos, Z_net, cfg=EXP_CONFIG):
                             "" if Z_net is None else f"{Z_net[i, j]:.6g}"])
 
 
-# ============================ 3. summary: ours vs paper ============================
+# ---- 3. summary: ours vs paper ----
 def newest_run(results_dir, prefix, preset):
     """Newest folder results/<prefix>_<stamp>/ whose report.txt says 'preset <preset>' (dated names sort by time)."""
     for d in sorted(glob.glob(os.path.join(results_dir, f"{prefix}_20*")), reverse=True):
@@ -300,6 +285,7 @@ def newest_run(results_dir, prefix, preset):
 
 
 def read_csv(path):
+    """A CSV file as a list of dicts."""
     with open(path, newline="") as fh:
         return list(csv.DictReader(fh))
 
@@ -350,7 +336,7 @@ def build_summary(preset, results_dir="results", cal_cfg=CAL_CONFIG):
         r1 = r2 = "not run"
     add(P["table"], "H[v0,v0] / H[kappa,kappa]", r1, P["ratio_v0_kappa"], d or "-")
     add(P["table"], "H[vbar,vbar] / H[kappa,kappa]", r2, P["ratio_vbar_kappa"], d or "-")
-    seed = str(cal_cfg["seeds"]["figure_seed"])           # paper [Table 11]: seed 2; Table 10 seed NOT IN PAPER, same
+    seed = str(cal_cfg["seeds"]["figure_seed"])           # paper [Table 11]: seed 2; Table 10 gives none, same seed used
     for exp, table in (("bates_on_heston", "Table 10, p.22"), ("bates", "Table 11, p.24")):
         d = newest_run(results_dir, f"calibration_{exp}", preset)
         by_case = {r["case"]: r for r in read_csv(os.path.join(d, "cases.csv")) if r["seed"] == seed} if d else {}
@@ -376,13 +362,13 @@ def _digits(quantity):
     return 8 if quantity == "R2" else 4
 
 def write_summary(rows, run_dir, preset):
-    """summary.csv (all rows) and summary.md (one table per paper table) for Viktor's report."""
+    """summary.csv (all rows) and summary.md (one table per paper table) for the report."""
     csv_path, md_path = os.path.join(run_dir, "summary.csv"), os.path.join(run_dir, "summary.md")
     with open(csv_path, "w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=["table", "quantity", "ours", "paper", "source"])
         w.writeheader()
         w.writerows({**r, "ours": _fmt(r["ours"], _digits(r["quantity"])),
-                     "paper": _fmt(r["paper"], _digits(r["quantity"]))} for r in rows)    
+                     "paper": _fmt(r["paper"], _digits(r["quantity"]))} for r in rows)
     L = [f"# Ours vs paper (preset {preset})", "",
          "Our numbers come from the newest run of each block with this preset (folder in 'source' of summary.csv).",
          "Paper timings are on an Intel i5 CPU / NVIDIA Tesla P100 GPU [Table 7 caption]; ours are on this machine.", ""]
@@ -396,7 +382,7 @@ def write_summary(rows, run_dir, preset):
     return csv_path, md_path
 
 
-# ============================ main ============================
+# ---- main ----
 def run(cfg=EXP_CONFIG, preset=None, what="all", log=print):
     """Run fig3 / landscapes / summary (or all) and write report.txt. Returns (run_dir, results dict)."""
     preset = preset or cfg["preset"]
